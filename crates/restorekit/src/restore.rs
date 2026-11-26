@@ -272,38 +272,43 @@ const RESTORE_ATTEMPTS: u32 = 5;
 /// mode" before the device reappeared.
 const RESTORE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// Whether a failed restore is worth retrying: the log tail indicates the
-/// device connection dropped mid-transfer rather than a real restore error
-/// (bad firmware, TSS rejection, ...).
-fn is_transient_failure(err: &Error) -> bool {
-    const MARKERS: &[&str] = &[
-        // libimobiledevice property-list-service short write (e.g. -256).
-        "Failed to send data",
-        // restored read side dropped.
-        "Could not read data",
-        "Unable to receive message from FDR",
-        "usb_bulk_transfer",
-        // The target dropped off USB during the DFU→recovery reboot while the
-        // stage-1 (iBEC/RestoreDCP) components were going over — almost always
-        // recovers on another attempt once the device settles.
-        "Unable to place device into recovery mode from DFU mode",
-        "Unable to send iBoot stage 1 components",
-    ];
-    // The ASR filesystem push dropping mid-transfer (flaky USB) is transient, but
-    // its signature gets buried: the device emits dozens of trailing errors (the
-    // per-chunk send retries, then "Unable to discover device mode") that push
-    // the real marker out of the short display tail. So scan a much larger slice
-    // of the just-failed attempt's captured log for the ASR-drop signature.
-    // These are specific to the transport push and never appear in a genuine
-    // restore-operation failure, so they won't cause those to retry.
-    const TRANSPORT_MARKERS: &[&str] = &["Unable to send data to ASR", "Unable to send filesystem"];
-    let Error::RestoreFailed { log_tail, .. } = err else {
-        return false;
-    };
-    MARKERS.iter().any(|m| log_tail.contains(m))
-        || TRANSPORT_MARKERS
-            .iter()
-            .any(|m| sys::error_tail(500).contains(m))
+impl Error {
+    /// Whether another attempt can recover from this failed restore: the
+    /// device connection dropped mid-transfer rather than the restore itself
+    /// failing (bad firmware, TSS rejection, ...). Ask in the process that ran
+    /// the attempt, right after it fails: an ASR drop is looked for in that
+    /// attempt's whole captured log, beyond `log_tail`.
+    pub fn is_transient_restore_failure(&self) -> bool {
+        const MARKERS: &[&str] = &[
+            // libimobiledevice property-list-service short write (e.g. -256).
+            "Failed to send data",
+            // restored read side dropped.
+            "Could not read data",
+            "Unable to receive message from FDR",
+            "usb_bulk_transfer",
+            // The target dropped off USB during the DFU→recovery reboot while the
+            // stage-1 (iBEC/RestoreDCP) components were going over — almost always
+            // recovers on another attempt once the device settles.
+            "Unable to place device into recovery mode from DFU mode",
+            "Unable to send iBoot stage 1 components",
+        ];
+        // The ASR filesystem push dropping mid-transfer (flaky USB) is transient, but
+        // its signature gets buried: the device emits dozens of trailing errors (the
+        // per-chunk send retries, then "Unable to discover device mode") that push
+        // the real marker out of the short display tail. So scan a much larger slice
+        // of the just-failed attempt's captured log for the ASR-drop signature.
+        // These are specific to the transport push and never appear in a genuine
+        // restore-operation failure, so they won't cause those to retry.
+        const TRANSPORT_MARKERS: &[&str] =
+            &["Unable to send data to ASR", "Unable to send filesystem"];
+        let Error::RestoreFailed { log_tail, .. } = self else {
+            return false;
+        };
+        MARKERS.iter().any(|m| log_tail.contains(m))
+            || TRANSPORT_MARKERS
+                .iter()
+                .any(|m| sys::error_tail(500).contains(m))
+    }
 }
 
 /// Appended to a restore that failed loading iBoot's stage-1 firmware even
@@ -493,7 +498,7 @@ fn run(
                 progress(Event::Done);
                 return Ok(obliteration);
             }
-            Err(e) if attempt < attempts && is_transient_failure(&e) => {
+            Err(e) if attempt < attempts && e.is_transient_restore_failure() => {
                 progress(Event::RestoreRetrying {
                     attempt,
                     max_attempts: attempts,
@@ -779,9 +784,9 @@ mod tests {
         let tail = || "Could not read data (-2). Aborting.".to_string();
         let reported = failure(-11, Some(DeviceStatus(6)), tail());
         assert!(reported.to_string().contains("Disk Failure (6)"));
-        assert!(!is_transient_failure(&reported));
+        assert!(!reported.is_transient_restore_failure());
         // The connection dropped before the device reported anything.
-        assert!(is_transient_failure(&failure(-11, None, tail())));
+        assert!(failure(-11, None, tail()).is_transient_restore_failure());
         // The device finished, then a request on the host failed.
         assert!(matches!(
             failure(-14, Some(DeviceStatus(0)), tail()),
@@ -806,15 +811,15 @@ mod tests {
                        ipsw_extract_send: send failed"
                 .into(),
         };
-        assert!(is_transient_failure(&transport));
+        assert!(transport.is_transient_restore_failure());
 
         let real = Error::RestoreFailed {
             status: -1,
             log_tail: "unable to get SHSH blobs for this device".into(),
         };
-        assert!(!is_transient_failure(&real));
+        assert!(!real.is_transient_restore_failure());
 
-        assert!(!is_transient_failure(&Error::WaitTimeout));
+        assert!(!Error::WaitTimeout.is_transient_restore_failure());
     }
 
     #[test]
