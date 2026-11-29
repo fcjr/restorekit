@@ -34,7 +34,7 @@ use crate::error::{Error, Result};
 /// The label lockdownd logs with each request.
 const LABEL: &CStr = c"restorekit";
 
-/// Ask the running iPhone or iPad with this ECID to reboot into recovery mode.
+/// Ask the running mobile device with this ECID to reboot into recovery mode.
 ///
 /// The device is found by the `UniqueChipID` its lockdownd reports without
 /// pairing, among the USB devices listed by the host's usbmuxd: Apple's on
@@ -402,7 +402,7 @@ fn unusable(error: ErrorStack) -> Error {
     Error::SupervisionIdentity(error.to_string())
 }
 
-/// A running iPhone or iPad the host's usbmuxd lists, as [`devices`] reads it
+/// A running mobile device the host's usbmuxd lists, as [`devices`] reads it
 /// without pairing.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -422,12 +422,12 @@ impl RunningDevice {
         match (&self.identity, &self.product_type) {
             (Some(Identity { model: Some(m), .. }), _) => m.name.to_string(),
             (_, Some(product_type)) => product_type.clone(),
-            _ => "Unknown iPhone or iPad".into(),
+            _ => "Unknown mobile device".into(),
         }
     }
 }
 
-/// The running iPhones and iPads on USB that [`enter`] can reach.
+/// The running mobile devices on USB that [`enter`] can reach.
 pub fn devices() -> Result<Vec<RunningDevice>> {
     let host = HostUsbmuxd::select()?;
     let list = || -> Result<Vec<RunningDevice>> {
@@ -462,100 +462,100 @@ pub fn devices() -> Result<Vec<RunningDevice>> {
         .unwrap_or_default())
 }
 
-/// Fill in the ECID and model of each running iPhone and iPad in `devices`
-/// that [`devices()`] reaches, matched to its USB serial by UDID. Best-effort,
-/// and cheap enough to call on every poll: it asks usbmuxd nothing unless a
-/// running device it hasn't matched yet is on USB, and then at most every
-/// [`ASK_AGAIN`].
+/// Fill in missing ECIDs and chip identities of running mobile devices. A USB
+/// serial matches the UDID from lockdown. An ECID can also match a device whose
+/// USB serial is unavailable.
 pub fn identify(devices: &mut [device::Device]) {
-    let running = |d: &device::Device| {
-        d.mode == UsbMode::Other && d.ecid.is_none() && RUNNING_PIDS.contains(&d.usb.pid)
-    };
-    let mut candidates: Vec<&mut device::Device> =
-        devices.iter_mut().filter(|d| running(d)).collect();
-    if candidates.is_empty() {
-        return;
-    }
-    let lock = || LEARNED.lock().unwrap_or_else(|e| e.into_inner());
-    let fill = |d: &mut device::Device, ecid: u64, identity: &Option<Identity>| {
-        d.ecid = Some(ecid);
-        if d.identity.is_none() {
-            d.identity = identity.clone();
-        }
-    };
+    identify_with(devices, &LEARNED, self::devices);
+}
 
-    // A running device's ECID and model don't change, so one match lasts.
-    {
-        let learned = lock();
-        for d in candidates.iter_mut() {
-            if let Some((ecid, identity)) = learned.by_serial.get(&udid_key(&d.serial)) {
-                fill(d, *ecid, identity);
-            }
+fn identify_with(
+    devices: &mut [device::Device],
+    cache: &Mutex<Learned>,
+    query: impl FnOnce() -> Result<Vec<RunningDevice>>,
+) {
+    let lock = || cache.lock().unwrap_or_else(|e| e.into_inner());
+    let mut learned = lock();
+    let mut missing = Vec::new();
+    let incomplete =
+        |d: &device::Device| d.ecid.is_none() || d.identity.is_none() || d.identifier().is_none();
+    for d in devices {
+        if d.mode != UsbMode::Mobile || !incomplete(d) {
+            continue;
+        }
+        let serial = udid_key(&d.serial);
+        if serial.is_empty() && d.ecid.is_none() {
+            continue;
+        }
+        learned.fill(d, &serial);
+        if incomplete(d) {
+            missing.push((d, serial));
         }
     }
-    candidates.retain(|d| d.ecid.is_none());
-    if candidates.is_empty() {
+    if missing.is_empty()
+        || learned.asking
+        || learned.asked.is_some_and(|t| t.elapsed() < ASK_AGAIN)
+    {
         return;
     }
-    {
-        let mut learned = lock();
-        if learned.asking || learned.asked.is_some_and(|t| t.elapsed() < ASK_AGAIN) {
-            return;
-        }
-        learned.asking = true;
-    }
-    let found = self::devices();
+    learned.asking = true;
+    drop(learned);
+
+    let found = query();
     let mut learned = lock();
     learned.asking = false;
     learned.asked = Some(Instant::now());
-    let Ok(found) = found else {
-        return;
-    };
-    for r in &found {
-        let key = udid_key(&r.udid);
-        if !key.is_empty() {
-            learned.by_serial.insert(key, (r.ecid, r.identity.clone()));
+    if let Ok(found) = found {
+        for mut r in found {
+            let key = udid_key(&r.udid);
+            if let Some(previous) = learned.by_serial.remove(&key).filter(|p| p.ecid == r.ecid) {
+                r.identity = r.identity.or(previous.identity);
+                r.product_type = r.product_type.or(previous.product_type);
+            }
+            learned.by_serial.insert(key, r);
         }
-    }
-    // A device whose USB serial this host can't read is matched when it's the
-    // only one on either side.
-    let lone = candidates.len() == 1 && found.len() == 1;
-    for d in candidates {
-        let serial = udid_key(&d.serial);
-        if let Some(r) = found
-            .iter()
-            .find(|r| (!serial.is_empty() && udid_key(&r.udid) == serial) || lone)
-        {
-            fill(d, r.ecid, &r.identity);
+        for (d, serial) in missing {
+            learned.fill(d, &serial);
         }
     }
 }
 
 /// How long [`identify`] waits before asking usbmuxd again about a running
-/// device it couldn't match.
+/// device it couldn't identify.
 pub const ASK_AGAIN: Duration = Duration::from_secs(5);
 
-/// What [`identify`] has learned, by USB serial, and when it last asked.
+#[derive(Default)]
 struct Learned {
-    by_serial: HashMap<String, (u64, Option<Identity>)>,
+    by_serial: HashMap<String, RunningDevice>,
     asked: Option<Instant>,
     asking: bool,
 }
 
-static LEARNED: LazyLock<Mutex<Learned>> = LazyLock::new(|| {
-    Mutex::new(Learned {
-        by_serial: HashMap::new(),
-        asked: None,
-        asking: false,
-    })
-});
+impl Learned {
+    fn fill(&self, d: &mut device::Device, serial: &str) {
+        let matched = if serial.is_empty() {
+            self.by_serial.values().find(|r| Some(r.ecid) == d.ecid)
+        } else {
+            self.by_serial.get(serial)
+        };
+        if let Some(r) = matched.filter(|r| d.ecid.is_none_or(|ecid| ecid == r.ecid)) {
+            d.ecid = Some(r.ecid);
+            if d.identity.is_none() {
+                d.identity.clone_from(&r.identity);
+            }
+            if d.identifier().is_none() {
+                d.product_type.clone_from(&r.product_type);
+            }
+        }
+    }
+}
 
-/// The product IDs of a running iPhone, iPad or iPod's USB configurations.
-const RUNNING_PIDS: std::ops::RangeInclusive<u16> = 0x1290..=0x12af;
+static LEARNED: LazyLock<Mutex<Learned>> = LazyLock::new(Mutex::default);
 
 /// A UDID as a USB serial carries it: no dash, any case.
 fn udid_key(udid: &str) -> String {
-    udid.chars()
+    udid.trim_end_matches('\0')
+        .chars()
         .filter(|c| *c != '-')
         .map(|c| c.to_ascii_lowercase())
         .collect()
@@ -667,7 +667,7 @@ impl<'a> Lockdown<'a> {
                 return None;
             }
         }
-        self.uint_value(c"UniqueChipID")
+        self.uint_value(c"UniqueChipID").filter(|&id| id != 0)
     }
 
     /// An integer lockdownd reports without pairing.
@@ -787,6 +787,90 @@ fn check(code: c_int) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mobile(serial: &str, ecid: Option<u64>) -> device::Device {
+        let mut d = device::tests::dev(UsbMode::Mobile, 1);
+        d.usb.pid = 0x12ab;
+        d.serial = serial.into();
+        d.ecid = ecid;
+        d.identity = None;
+        d
+    }
+
+    fn ipad(udid: &str, ecid: u64) -> RunningDevice {
+        let model = device::lookup_identifier("iPad15,7").unwrap();
+        RunningDevice {
+            udid: udid.into(),
+            ecid,
+            product_type: Some(model.identifier.into()),
+            identity: Some(Identity {
+                cpid: model.cpid,
+                bdid: model.bdid,
+                srtg: None,
+                model: Some(*model),
+            }),
+        }
+    }
+
+    #[test]
+    fn lockdown_completes_partial_usb_identities() {
+        let mut known_chip = mobile("older-udid", None);
+        known_chip.identity = ipad("", 2).identity;
+        known_chip.identity.as_mut().unwrap().srtg = Some("USB".into());
+        let mut usb = [mobile("000081200000000000000001\0", Some(1)), known_chip];
+        let cache = Mutex::default();
+        identify_with(&mut usb, &cache, || {
+            Ok(vec![
+                ipad("OLDER-UDID", 2),
+                ipad("00008120-0000000000000001", 1),
+            ])
+        });
+        assert_eq!(usb[0].identifier(), Some("iPad15,7"));
+        assert_eq!(usb[0].ecid, Some(1));
+        assert_eq!(usb[1].ecid, Some(2));
+        assert_eq!(usb[1].srtg(), Some("USB"));
+
+        let mut next = [mobile("older-udid", None), mobile("", Some(1))];
+        identify_with(&mut next, &cache, || panic!("complete cache hit"));
+        assert_eq!(next[0].ecid, Some(2));
+        assert!(next.iter().all(|d| d.identifier() == Some("iPad15,7")));
+    }
+
+    #[test]
+    fn lockdown_can_report_its_product_type_before_its_chip_and_board() {
+        let cache = Mutex::default();
+        let mut d = [mobile("legacy", None)];
+        identify_with(&mut d, &cache, || {
+            Ok(vec![RunningDevice {
+                identity: None,
+                ..ipad("legacy", 1)
+            }])
+        });
+        assert_eq!(d[0].ecid, Some(1));
+        assert!(d[0].identity.is_none());
+        assert_eq!(d[0].identifier(), Some("iPad15,7"));
+        identify_with(&mut d, &cache, || panic!("throttled"));
+        cache.lock().unwrap().asked = None;
+        identify_with(&mut d, &cache, || Ok(vec![ipad("legacy", 1)]));
+        assert_eq!(d[0].identifier(), Some("iPad15,7"));
+    }
+
+    #[test]
+    fn one_lockdown_device_is_not_an_identity_match() {
+        for (serial, ecid) in [("different", None), ("same", Some(2)), ("", None)] {
+            let mut usb = [mobile(serial, ecid)];
+            identify_with(&mut usb, &Mutex::default(), || Ok(vec![ipad("same", 1)]));
+            assert_eq!(usb[0].ecid, ecid);
+            assert!(usb[0].identity.is_none());
+        }
+        for mode in [UsbMode::Restore, UsbMode::Other] {
+            let mut usb = [mobile("same", None)];
+            usb[0].mode = mode;
+            identify_with(&mut usb, &Mutex::default(), || {
+                panic!("not a running mobile device")
+            });
+        }
+    }
 
     #[test]
     fn lockdown_results_map_to_errors() {

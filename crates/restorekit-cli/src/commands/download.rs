@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use indicatif::ProgressBar;
 use restorekit::progress::Event;
-use restorekit::{firmware, Error, Result};
+use restorekit::{firmware, Device, Error, Result};
 
 use super::render;
 
@@ -19,23 +19,8 @@ pub fn run(
     let identifier = match identifier {
         Some(id) => id,
         None => {
-            // A running iPhone or iPad isn't ready to restore, but its model is
-            // known, which is all a download needs.
-            let device = match super::dfu::select_device(ecid, json) {
-                Ok(device) => device,
-                Err(e) => super::restore::running_ios_target(ecid)?.ok_or(e)?,
-            };
-            let identity = device
-                .identity
-                .as_ref()
-                .expect("selected device carries an identity");
-            let id = device
-                .identifier()
-                .ok_or(Error::UnknownModel {
-                    cpid: identity.cpid,
-                    bdid: identity.bdid,
-                })?
-                .to_string();
+            let device = super::dfu::select_device(ecid, json)?;
+            let id = firmware_identifier(&device)?.to_owned();
             if !json {
                 println!(
                     "Detected {} in {} mode.",
@@ -85,4 +70,15 @@ pub fn run(
         println!("Firmware ready: {}", path.display());
     }
     Ok(())
+}
+
+/// The firmware mapping for an enumerated device, when the user hasn't supplied one.
+pub(super) fn firmware_identifier(device: &Device) -> Result<&str> {
+    device.identifier().ok_or_else(|| match &device.identity {
+        Some(i) => Error::UnknownModel {
+            cpid: i.cpid,
+            bdid: i.bdid,
+        },
+        None => Error::FirmwareResolution("device model unavailable; pass --identifier".into()),
+    })
 }
