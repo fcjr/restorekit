@@ -10,7 +10,6 @@
     onDongleFwProgress,
     pickIpsw,
     pickSupervisor,
-    isIos,
     osName,
     modeInfo,
     exportHistoryCsv,
@@ -219,22 +218,20 @@
       helperState !== "" &&
       helperState !== "enabled" &&
       phase === "idle" &&
-      (devices.length === 0 || devices.some((d) => !isIos(d))),
+      (devices.length === 0 || devices.some((d) => !d.ios)),
   );
-
-  const isRunningIos = (d: Device) => isIos(d) && d.mode === "other" && !!d.ecid;
 
   // Which action a device gets: full restore config, WinUSB setup, DFU trigger,
   // recovery entry, or manual instructions.
   function deviceMode(d: Device): "restore" | "usb" | "dfu" | "recovery" | "ios-manual" | "manual" | "none" {
     if (d.restorable) return d.driver_ready ? "restore" : "usb";
     // An Apple accessory (keyboard, display, ...) isn't a restore target.
-    if (d.mode === "other" && d.kind === "device") return "none";
+    if ((d.mode === "other" || d.mode === "mobile") && d.kind === "device") return "none";
     // A running iPhone or iPad reboots into recovery over USB, from any host.
-    if (isRunningIos(d)) return "recovery";
+    if (d.restore_via_recovery) return "recovery";
     // Any other iPhone or iPad (restore mode after an interrupted restore,
     // WTF) gets to recovery by hand. The Mac DFU trigger isn't for it.
-    if (isIos(d)) return "ios-manual";
+    if (d.ios) return "ios-manual";
     // Already in DFU over Debug USB, just unreadable here:
     // re-triggering can't help.
     if (d.mode === "kis") return d.driver_ready ? "manual" : "usb";
@@ -245,7 +242,7 @@
   const mMode = $derived(selected ? deviceMode(selected) : "restore");
   // Revive and Obliterate haven't been tried on an iPhone or iPad yet.
   $effect(() => {
-    if (selected && isIos(selected) && !running) restoreMode = "restore";
+    if (selected && selected.ios && !running) restoreMode = "restore";
   });
 
   const progress = $derived.by(() => {
@@ -279,16 +276,13 @@
     restore: "var(--ok)",
     wtf: "var(--danger)",
     booted: "var(--acc)",
+    mobile: "var(--acc)",
     billboard: "var(--danger)",
     other: "var(--fnt)",
   };
-  // A running iPhone or iPad is one step from a restore, unlike other
-  // "other" devices.
-  const modeColor = (d: Device) => (isIos(d) && d.mode === "other" ? "var(--acc)" : MODE_COLOR[d.mode]);
-
   function firmwareLine(): string {
     if (ipswPath) return ipswPath.split("/").pop() ?? "local IPSW";
-    if (firmware) return `${osName(firmware.identifier)} ${firmware.version}, ${gib(firmware.size)}`;
+    if (firmware) return `${osName(firmware.identifier) ?? "Firmware"} ${firmware.version}, ${gib(firmware.size)}`;
     return "resolved automatically";
   }
 
@@ -683,7 +677,7 @@
     const target = devices.find(
       (d) =>
         (d.mode === "booted" || d.mode === "recovery") &&
-        !isIos(d) &&
+        !d.ios &&
         !autoTriggered.has(d.serial) &&
         (d.via_dongle ? true : hostReady),
     );
@@ -707,7 +701,7 @@
     if (j && j.status === "done") return { label: "Done", color: JOB_COLOR.done };
     if (j && j.status === "failed") return { label: "Failed", color: JOB_COLOR.failed };
     if (j && j.status === "canceled") return { label: "Canceled", color: JOB_COLOR.canceled };
-    if (r.device) return { label: modeInfo(r.device).label, color: modeColor(r.device) };
+    if (r.device) return { label: modeInfo(r.device).label, color: MODE_COLOR[r.device.mode] };
     if (pendingRecovery && r.ecid === pendingRecovery.ecid) return { label: "Rebooting", color: "var(--alt)" };
     return { label: "—", color: "var(--mut)" };
   }
@@ -1039,7 +1033,7 @@
       if (!ipsw) throw new Error("no firmware to restore");
       // A running iPhone or iPad goes to recovery mode only now, with its
       // firmware in hand: iBoot reboots out of recovery after 15 idle minutes.
-      if (isRunningIos(active)) {
+      if (active.restore_via_recovery) {
         phase = "idle";
         await takeToRecovery(active);
       }
@@ -1267,7 +1261,7 @@
               {restoring ? `Restoring, ${selectedJob.step.toLowerCase()}` : selectedJob.status}
             </div>
           {:else if selected}
-            <div class="eyebrow" style="color:{modeColor(selected)}">
+            <div class="eyebrow" style="color:{MODE_COLOR[selected.mode]}">
               {modeInfo(selected).label}, {modeInfo(selected).hint}
             </div>
           {:else if pendingRecovery && selectedRow.ecid === pendingRecovery.ecid}
@@ -1291,7 +1285,7 @@
               {/if}
               <!-- DFU trigger routing (port, hub, dongle) is for Macs: an
                    iPhone or iPad reaches recovery over USB from any port. -->
-              {#if !isIos(selected)}
+              {#if !selected.ios}
               {#if selected.port}
                 <div class="k">Port</div>
                 <div class="v">
@@ -1355,7 +1349,7 @@
             {#snippet restoreOptions()}
             <div class="opts">
               <div class="opt">
-                <span class="ok-label">{osName(selected.identifier)} ver.</span>
+                <span class="ok-label">{osName(selected.identifier) ?? "OS"} ver.</span>
                 <input class="field" placeholder="latest signed" bind:value={osVersion} />
               </div>
               <div class="opt">
@@ -1371,7 +1365,7 @@
                   {/if}
                 </span>
               </div>
-              {#if !isIos(selected)}
+              {#if !selected.ios}
               <div class="opt">
                 <span class="ok-label">Mode</span>
                 <span class="seg">
@@ -1450,7 +1444,9 @@
             </div>
           {:else if mMode === "ios-manual"}
             <div class="block">
-              {#if selected.mode === "restore"}
+              {#if selected.mode === "mobile"}
+                <p class="lede">The ECID for this {selected.kind} is unavailable. Reconnect it or put it into recovery mode manually.</p>
+              {:else if selected.mode === "restore"}
                 <p class="lede">This {selected.kind} is in restore mode. If a restore is running on it from the command line or another app, leave it until that finishes. Otherwise an interrupted restore left it here: restart it into recovery mode and it shows up ready to restore.</p>
               {:else}
                 <p class="lede">This {selected.kind} is in {modeInfo(selected).label} mode, which restorekit can't restore from. Restart it into recovery mode and it shows up ready to restore.</p>
@@ -1504,7 +1500,7 @@
                 <div class="dcard-meta">
                   {#if r.device && serialFor(r.device)}<span>serial {serialFor(r.device)}</span>{/if}
                   <span>ecid {r.ecid ?? "—"}</span>
-                  {#if r.device}<span>{isIos(r.device) && r.device.mode === "other" ? "running" : r.device.mode}{r.device.port?.location ? `, ${r.device.port.location}` : ""}{r.device.via_dongle ? ", via dongle" : ""}</span>{:else}<span>disconnected</span>{/if}
+                  {#if r.device}<span>{modeInfo(r.device).label}{r.device.port?.location ? `, ${r.device.port.location}` : ""}{r.device.via_dongle ? ", via dongle" : ""}</span>{:else}<span>disconnected</span>{/if}
                 </div>
                 {#if r.job && jobActive(r.job)}
                   <div class="dcard-prog">
@@ -1578,7 +1574,7 @@
                     {#if d.identifier}<button class="cellcopy mono cellsub" onclick={() => copy(d.identifier!)}>{d.identifier}</button>{/if}
                   </td>
                   <td><button class="cellcopy mono" onclick={() => copy(e ?? "")}>{e ?? "—"}</button></td>
-                  <td><button class="cellcopy" onclick={() => copy(d.mode)}><span class="mtag" style="color:{modeColor(d)}">{modeInfo(d).label}</span></button></td>
+                  <td><button class="cellcopy" onclick={() => copy(d.mode)}><span class="mtag" style="color:{MODE_COLOR[d.mode]}">{modeInfo(d).label}</span></button></td>
                   <td><button class="cellcopy" onclick={() => copy(d.port?.location ?? "")}>{d.port?.location ?? "—"}</button></td>
                   {#if showQrInList}
                     <td class="qrcell">{#if q && qrCache[q.value]}{@html qrCache[q.value]}{/if}</td>
@@ -1645,7 +1641,7 @@
                 <td>
                   {#if dg.target}
                     <button class="cellcopy" onclick={() => copy(dg.target!.name)}>{dg.target.name}</button>
-                    <span class="cellsub"><span class="mtag" style="color:{modeColor(dg.target)}">{modeInfo(dg.target).label}</span></span>
+                    <span class="cellsub"><span class="mtag" style="color:{MODE_COLOR[dg.target.mode]}">{modeInfo(dg.target).label}</span></span>
                   {:else if dg.status?.target_attached}
                     <span class="cellsub">attached, but its USB data isn't reaching this computer</span>
                   {:else}
@@ -1756,8 +1752,8 @@
             ? "Revive reinstalls firmware and keeps existing data. Nothing is erased, and the target reboots when done."
             : restoreMode === "obliterate"
               ? `This destroys the encryption key and stops. The ${active.kind} is wiped but no OS is reinstalled, so it will be left unbootable. Run Erase & restore afterward to make it usable. It cannot be undone.`
-              : `This erases all data on the target and installs a fresh copy of ${osName(firmware?.identifier ?? active.identifier)}. It cannot be undone.`}
-          {#if isRunningIos(active)}
+              : `This erases all data on the target and installs a fresh copy of ${osName(firmware?.identifier ?? active.identifier) ?? "the operating system"}. It cannot be undone.`}
+          {#if active.restore_via_recovery}
             Once the firmware is downloaded, the {active.kind} reboots into recovery mode and the restore starts.
           {/if}
         </p>

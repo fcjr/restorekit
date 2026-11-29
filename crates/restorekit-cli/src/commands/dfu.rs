@@ -2,8 +2,8 @@ use std::io::{IsTerminal, Write};
 use std::time::Duration;
 
 use restorekit::progress::Event;
-use restorekit::recovery::{self, Supervisor};
-use restorekit::{device, Device, DfuOutcome, DfuVia, Error, Result, Target, UsbMode};
+use restorekit::recovery;
+use restorekit::{device, Device, DfuOutcome, DfuVia, Error, Result, UsbMode};
 
 use super::render;
 
@@ -54,13 +54,38 @@ pub(crate) fn ensure_target_free(dongle: Option<&str>) -> Result<()> {
         .try_for_each(restorekit::restore::ensure_free)
 }
 
-/// Pick the target device: by ECID when given, otherwise the sole ready one,
-/// otherwise an interactive picker (errors in `--json` / non-TTY mode).
+/// Select an explicit ECID, a ready device, or the sole running iOS device
+/// when there is no Mac or dongle to trigger.
 pub(crate) fn select_device(ecid: Option<u64>, json: bool) -> Result<Device> {
-    match ecid {
-        Some(e) => device::find(Target::Ecid(e)),
-        None => select_from(ready_devices()?, json),
+    let mut devices = device::list()?;
+    if ecid.is_some() {
+        device::identify(&mut devices);
+    } else if devices.iter().any(Device::ready_to_restore) {
+        devices.retain(Device::ready_to_restore);
+        return select_from(devices, json);
     }
+    recovery::identify(&mut devices);
+    if let Some(ecid) = ecid {
+        return devices
+            .into_iter()
+            .find(|d| d.ecid == Some(ecid))
+            .ok_or(Error::EcidNotFound(ecid));
+    }
+    if has_dfu_target(&devices) || restorekit::dongle::list().is_ok_and(|d| !d.is_empty()) {
+        return Err(Error::NoDeviceFound);
+    }
+    devices.retain(Device::is_running_ios);
+    match devices.len() {
+        0 => Err(Error::NoDeviceFound),
+        1 => Ok(devices.pop().unwrap()),
+        n => Err(Error::MultipleRunningDevices(n)),
+    }
+}
+
+pub(super) fn has_dfu_target(devices: &[Device]) -> bool {
+    devices
+        .iter()
+        .any(|d| !d.is_ios() && !matches!(d.mode, UsbMode::Other | UsbMode::Mobile))
 }
 
 fn select_from(mut devices: Vec<Device>, json: bool) -> Result<Device> {
@@ -376,17 +401,13 @@ pub fn raw_vdm(json: bool, words: &[u32], port: Option<i32>) -> Result<()> {
     Ok(())
 }
 
-/// Ensure a device is ready to restore: return it if already there (with the
-/// interactive picker when several are present and no ECID pins one),
-/// otherwise put a Mac into DFU via a dongle or the host, or a running iPhone
-/// or iPad into recovery (pairing as `supervisor` if given), and wait. Shared
-/// by `restore`.
-pub(crate) fn ensure_present(
+/// Select a ready device or a running iOS device, triggering DFU if needed
+/// for a Mac. Recovery entry waits until the firmware and user are ready.
+pub(crate) fn restore_target(
     json: bool,
     timeout: Duration,
     dongle: Option<String>,
     ecid: Option<u64>,
-    supervisor: Option<&Supervisor>,
 ) -> Result<Device> {
     // An explicit dongle routes the trigger through it, but a Mac that's
     // already in DFU is used as is: triggering it again only bounces it.
@@ -417,50 +438,17 @@ pub(crate) fn ensure_present(
             _ => Ok(dev),
         };
     }
-    // Already ready? Use it without re-triggering.
-    if let Some(e) = ecid {
-        let mut devices = device::list()?;
-        device::identify(&mut devices);
-        recovery::identify(&mut devices);
-        match devices.into_iter().find(|d| d.ecid == Some(e)) {
-            Some(dev) if dev.ready_to_restore() => return Ok(dev),
-            // A running iPhone or iPad restores from recovery mode.
-            Some(dev) if dev.is_ios() && dev.mode == UsbMode::Other => {
-                return super::recovery::to_recovery(json, e, supervisor);
-            }
-            Some(dev) if !json => {
-                println!(
-                    "{} is in {} mode; putting it into DFU...",
-                    dev.display_name(),
-                    dev.mode
-                );
-            }
-            _ => {}
-        }
-    } else {
-        let present = ready_devices()?;
-        if !present.is_empty() {
-            return select_from(present, json);
-        }
-        // Running iPhones or iPads and nothing to trigger DFU on: take the
-        // iPhone or iPad to recovery instead.
-        let mut devices = device::list()?;
-        recovery::identify(&mut devices);
-        let running: Vec<u64> = devices
-            .iter()
-            .filter(|d| d.is_ios() && d.mode == UsbMode::Other)
-            .filter_map(|d| d.ecid)
-            .collect();
-        let mac = devices
-            .iter()
-            .any(|d| !d.is_ios() && d.mode != UsbMode::Other);
-        let dongles = restorekit::dongle::list().is_ok_and(|d| !d.is_empty());
-        if !running.is_empty() && !mac && !dongles {
-            return match running.as_slice() {
-                [e] => super::recovery::to_recovery(json, *e, supervisor),
-                _ => Err(Error::MultipleRunningDevices(running.len())),
-            };
-        }
+    match select_device(ecid, json) {
+        Ok(d) if d.ready_to_restore() || d.is_running_ios() => return Ok(d),
+        Ok(d) if !json => println!(
+            "{} is in {} mode; putting it into DFU...",
+            d.display_name(),
+            d.mode
+        ),
+        Ok(_) | Err(Error::NoDeviceFound | Error::EcidNotFound(_)) => {}
+        Err(e) => return Err(e),
+    }
+    if ecid.is_none() {
         // Already in DFU over Debug USB but unreadable here: triggering again
         // can't help, except on Windows with a dongle, which puts it back into
         // DFU so Windows' driver picks it up.

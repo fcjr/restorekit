@@ -18,6 +18,9 @@ pub enum Error {
     #[error("no device with ECID {0:#x} is connected")]
     EcidNotFound(u64),
 
+    #[error("device ECID unavailable; reconnect the device or enter recovery mode manually")]
+    MissingEcid,
+
     #[error("no Mac with ECID {0:#x} is connected to this host")]
     EcidNotConnected(u64),
 
@@ -105,20 +108,22 @@ pub enum Error {
     UsbmuxdUnreachable,
 
     #[error(
-        "no running iPhone or iPad with ECID {0:#x} is visible to usbmuxd. A Mac can't be \
+        "no running mobile device with ECID {0:#x} is visible to usbmuxd. A Mac can't be \
          reached this way: put it in DFU mode instead{hint}",
         hint = running_device_hint()
     )]
     RunningDeviceNotFound(u64),
 
     #[error(
-        "no running iPhone or iPad is visible to usbmuxd. A Mac can't be reached this way: put \
+        "no running mobile device is visible to usbmuxd. A Mac can't be reached this way: put \
          it in DFU mode instead{hint}",
         hint = running_device_hint()
     )]
     NoRunningDevice,
 
-    #[error("{0} running iPhones and iPads are connected; select one by its ECID (see `restorekit list`)")]
+    #[error(
+        "{0} running mobile devices are connected; select one by its ECID (see `restorekit list`)"
+    )]
     MultipleRunningDevices(usize),
 
     #[error("the device is locked; unlock it and retry")]

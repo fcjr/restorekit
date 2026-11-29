@@ -84,7 +84,7 @@ fn select(mut devices: Vec<RunningDevice>, json: bool) -> Result<u64> {
             if json || !std::io::stdin().is_terminal() {
                 return Err(Error::MultipleRunningDevices(n));
             }
-            println!("Found {n} running iPhones and iPads:\n");
+            println!("Found {n} running mobile devices:\n");
             for (i, d) in devices.iter().enumerate() {
                 println!("  [{}] {} (ECID {:#x})", i + 1, d.display_name(), d.ecid);
             }

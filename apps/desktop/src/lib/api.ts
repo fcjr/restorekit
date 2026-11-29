@@ -3,7 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { downloadDir, join } from "@tauri-apps/api/path";
 import { open, save } from "@tauri-apps/plugin-dialog";
 
-export type Mode = "dfu" | "port-dfu" | "kis" | "recovery" | "wtf" | "restore" | "booted" | "billboard" | "other";
+export type Mode = "dfu" | "port-dfu" | "kis" | "recovery" | "wtf" | "restore" | "booted" | "mobile" | "billboard" | "other";
 
 /** The host USB-C port a device is cabled to (macOS only). */
 export interface Port {
@@ -29,6 +29,8 @@ export interface Device {
   /** Captured hardware serial (recovery/booted); null when unavailable (e.g. DFU). */
   serial_number: string | null;
   restorable: boolean;
+  ios: boolean;
+  restore_via_recovery: boolean;
   /** Host port and whether it's DFU-capable (macOS); null when undeterminable. */
   port: Port | null;
   /** Windows: false until WinUSB is bound. Always true on macOS/Linux. */
@@ -178,16 +180,14 @@ export const APPROVAL_REQUIRED = "helper-approval-required";
 /// trust this computer; the UI waits and retries.
 export const TRUST_PENDING = "trust-pending";
 
-/** Whether `d` is an iPhone, iPad or iPod (by its model). */
-export const isIos = (d: Device) => d.kind === "iPhone" || d.kind === "iPad" || d.kind === "iPod";
-
 /** The OS a model's firmware installs, by its identifier. */
-export function osName(identifier: string | null | undefined): string {
+export function osName(identifier: string | null | undefined): string | null {
   const id = identifier ?? "";
   if (id.startsWith("iBridge")) return "bridgeOS";
   if (id.startsWith("iPhone") || id.startsWith("iPod")) return "iOS";
   if (id.startsWith("iPad")) return "iPadOS";
-  return "macOS";
+  if (/^(Mac|iMac)/.test(id)) return "macOS";
+  return null;
 }
 
 /** The RID of the DFU-capable port `d` is on, to aim the host trigger at it. */
@@ -296,10 +296,10 @@ export const exportSeenCsv = () => saveCsv("export_seen_csv", "restorekit-device
 
 function browserMock(cmd: string): Promise<unknown> {
   const devices: Device[] = [
-    { mode: "dfu", name: "MacBook Pro (M1, Late 2020)", kind: "Mac", identifier: "MacBookPro17,1", chip: "CPID:8103", board: "BDID:24", ecid: "0x1a2b3c4d5e6f", srtg: "iBoot-11881.60.5", serial: "SDOM:01 CPID:8103 ECID:1a2b3c4d5e6f", serial_number: null, restorable: true, port: { dfu: true, location: "left-back", rid: 0 }, driver_ready: true, connection: "direct", via_dongle: null, host_dfu_capable: true },
-    { mode: "booted", name: "MacBook Air (M2, 2022)", kind: "Mac", identifier: "Mac14,2", chip: "CPID:8112", board: "BDID:28", ecid: "0x77aa22bb44cc", srtg: "iBoot-10151.1.1", serial: "SDOM:01 CPID:8112 ECID:77aa22bb44cc", serial_number: "C02XX1234567", restorable: false, port: { dfu: true, location: "left-back", rid: 0 }, driver_ready: true, connection: "dongle", via_dongle: "DL-1A2B3C4D", host_dfu_capable: false },
-    { mode: "other", name: "iPhone 17 Pro", kind: "iPhone", identifier: "iPhone18,1", chip: "CPID:8150", board: "BDID:0c", ecid: "0x2c4e6f8a1b3d5", srtg: null, serial: "000081500002C4E6F8A1B3D5", serial_number: null, restorable: false, port: { dfu: true, location: "left-front", rid: 1 }, driver_ready: true, connection: "direct", via_dongle: null, host_dfu_capable: true },
-    { mode: "other", name: "Apple device", kind: "device", identifier: null, chip: "", board: "", ecid: "", srtg: null, serial: "0x998877", serial_number: null, restorable: false, port: null, driver_ready: true, connection: "direct", via_dongle: null, host_dfu_capable: false },
+    { mode: "dfu", name: "MacBook Pro (M1, Late 2020)", kind: "Mac", identifier: "MacBookPro17,1", chip: "CPID:8103", board: "BDID:24", ecid: "0x1a2b3c4d5e6f", srtg: "iBoot-11881.60.5", serial: "SDOM:01 CPID:8103 ECID:1a2b3c4d5e6f", serial_number: null, ios: false, restore_via_recovery: false, restorable: true, port: { dfu: true, location: "left-back", rid: 0 }, driver_ready: true, connection: "direct", via_dongle: null, host_dfu_capable: true },
+    { mode: "booted", name: "MacBook Air (M2, 2022)", kind: "Mac", identifier: "Mac14,2", chip: "CPID:8112", board: "BDID:28", ecid: "0x77aa22bb44cc", srtg: "iBoot-10151.1.1", serial: "SDOM:01 CPID:8112 ECID:77aa22bb44cc", serial_number: "C02XX1234567", ios: false, restore_via_recovery: false, restorable: false, port: { dfu: true, location: "left-back", rid: 0 }, driver_ready: true, connection: "dongle", via_dongle: "DL-1A2B3C4D", host_dfu_capable: false },
+    { mode: "mobile", name: "iPhone 17 Pro", kind: "iPhone", identifier: "iPhone18,1", chip: "CPID:8150", board: "BDID:0c", ecid: "0x2c4e6f8a1b3d5", srtg: null, serial: "000081500002C4E6F8A1B3D5", serial_number: null, ios: true, restore_via_recovery: true, restorable: false, port: { dfu: true, location: "left-front", rid: 1 }, driver_ready: true, connection: "direct", via_dongle: null, host_dfu_capable: true },
+    { mode: "other", name: "Apple device", kind: "device", identifier: null, chip: "", board: "", ecid: "", srtg: null, serial: "0x998877", serial_number: null, ios: false, restore_via_recovery: false, restorable: false, port: null, driver_ready: true, connection: "direct", via_dongle: null, host_dfu_capable: false },
   ];
   const history: HistoryEntry[] = [
     { serial_number: "C02XX1234567", ecid: "0x77aa22bb44cc", model_identifier: "Mac14,2", name: "MacBook Air (M2, 2022)", mode: "recovery", status: "captured", timestamp_rfc3339: "2026-07-07T15:04:00.000Z" },
@@ -383,9 +383,9 @@ export function gib(bytes: number): string {
 /** The status label and hint for a device: its USB mode's, except where an
  *  iPhone or iPad takes a different path to a restore than a Mac. */
 export function modeInfo(d: Device): { label: string; hint: string } {
-  if (isIos(d) && d.mode === "recovery") return { label: "Recovery", hint: "ready to restore" };
-  if (isIos(d) && d.mode === "other")
-    return { label: "Running", hint: "restoring takes it to recovery mode" };
+  if (d.restore_via_recovery) return { label: "Running", hint: "restoring takes it to recovery mode" };
+  if (d.ios && d.mode === "recovery")
+    return { label: "Recovery", hint: d.restorable ? "ready to restore" : "ECID unavailable" };
   return MODES[d.mode];
 }
 
@@ -397,6 +397,7 @@ export const MODES: Record<Mode, { label: string; hint: string }> = {
   restore: { label: "Restore", hint: "restore in progress" },
   wtf: { label: "WTF", hint: "low-level mode" },
   booted: { label: "Booted", hint: "running macOS — put in DFU to restore" },
+  mobile: { label: "Running", hint: "normal USB mode" },
   billboard: { label: "Billboard", hint: "USB-C alternate mode failed" },
   other: { label: "Connected", hint: "not in a restore mode" },
 };

@@ -17,9 +17,7 @@ const DONGLE_DFU_TIMEOUT: Duration = Duration::from_secs(60);
 /// string so the backend can re-derive the exact ECID without a float round-trip.
 #[derive(Serialize)]
 pub struct DeviceView {
-    /// "dfu" | "port-dfu" | "kis" | "recovery" | "wtf" | "restore" | "booted" |
-    /// "billboard" | "other"
-    pub mode: String,
+    pub mode: UsbMode,
     pub name: String,
     /// What it is: "Mac" | "iPhone" | "iPad" | "iPod" | … | "device" when the
     /// model is unknown.
@@ -36,6 +34,8 @@ pub struct DeviceView {
     /// Whether restorekit can restore a device in this mode: DFU, Port DFU or
     /// Debug USB DFU, or recovery mode for an iPhone or iPad.
     pub restorable: bool,
+    pub ios: bool,
+    pub restore_via_recovery: bool,
     /// The host port this device is on (macOS): its firmware location name and
     /// whether it's the DFU-capable port. `None` when undeterminable.
     pub port: Option<restorekit::Port>,
@@ -62,9 +62,11 @@ fn view(d: Device) -> DeviceView {
         via_dongle,
         host_dfu_capable,
         restorable: d.ready_to_restore(),
+        ios: d.is_ios(),
+        restore_via_recovery: d.restore_via_recovery(),
         kind: d.kind().to_string(),
         driver_ready: d.driver_ready,
-        mode: d.mode.to_string(),
+        mode: d.mode,
         name: d.display_name(),
         identifier: d.identifier().map(str::to_string),
         chip: d

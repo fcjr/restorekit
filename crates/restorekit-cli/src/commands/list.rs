@@ -136,8 +136,6 @@ fn run_once(json: bool) -> Result<()> {
     );
     let dfu_port = restorekit::dfu::dfu_port_label();
     for d in &devices {
-        // A running iPhone or iPad that lockdownd identified.
-        let running = d.mode == UsbMode::Other && d.ecid.is_some();
         println!("  {} [{} mode]", d.display_name(), d.mode_label());
         println!("    usb: {}", d.usb.summary());
         if let Some(id) = d.identifier() {
@@ -165,7 +163,7 @@ fn run_once(json: bool) -> Result<()> {
             println!(
                 "    → port controller only; no model, serial, or ECID in this mode. Put it in DFU to read them."
             );
-        } else if (d.identity.is_none() || running) && !d.serial.is_empty() {
+        } else if (d.identity.is_none() || d.mode == UsbMode::Mobile) && !d.serial.is_empty() {
             println!("    serial: {}", d.serial);
         }
         // Which port and route reach DFU only matters for a Mac.
@@ -239,17 +237,13 @@ fn run_once(json: bool) -> Result<()> {
             "None are ready to restore: a Mac restores from DFU mode, an iPhone or iPad from DFU or \
              recovery mode."
         );
-        if devices
-            .iter()
-            .any(|d| d.is_ios() && d.mode == UsbMode::Other)
-        {
+        if devices.iter().any(restorekit::Device::restore_via_recovery) {
             println!(
                 "`restorekit restore --ecid <ECID>` takes a running iPhone or iPad to recovery \
                  mode first."
             );
         }
-        let mac = devices.iter().any(|d| !d.is_ios());
-        if mac && restorekit::host_can_trigger_dfu() {
+        if super::dfu::has_dfu_target(&devices) && restorekit::host_can_trigger_dfu() {
             println!("Run `restorekit dfu` to put the cabled target into DFU mode.");
         }
     }

@@ -755,6 +755,8 @@ pub enum UsbMode {
     /// RemoteXPC/NCM sidecar) advertising its Apple serial number; its exact
     /// model and ECID are filled in separately by [`identify`].
     Booted,
+    /// A running Apple device in the mobile USB product range used by usbmuxd.
+    Mobile,
     /// A Mac's USB-C port controller presenting a USB Billboard device — the
     /// fallback a port exposes after an alternate mode (e.g. Thunderbolt)
     /// fails to enter, as happens over a USB 2.0-only dongle. This is the port
@@ -762,12 +764,15 @@ pub enum UsbMode {
     /// or ECID, only the controller's own UID and the alt-mode SVID it tried.
     /// Put the Mac in DFU to read its real identity.
     Billboard,
-    /// Any other Apple USB device (e.g. an iPhone in normal mode).
+    /// Any other USB device.
     Other,
 }
 
 impl UsbMode {
-    fn from_pid(pid: u16) -> UsbMode {
+    fn from_ids(vid: u16, pid: u16) -> UsbMode {
+        if vid != APPLE_VID {
+            return Self::Other;
+        }
         match pid {
             DFU_PID => UsbMode::Dfu,
             PORT_DFU_PID => UsbMode::PortDfu,
@@ -775,6 +780,7 @@ impl UsbMode {
             0x1280..=0x1283 => UsbMode::Recovery,
             0x1222 => UsbMode::Wtf,
             0x12ac => UsbMode::Restore,
+            0x1290..=0x12af => UsbMode::Mobile,
             // The RemoteXPC/NCM gadget a booted macOS exposes to a USB host,
             // by model family: Mac mini, MacBook Pro, MacBook Air, iMac, then
             // every MacNN,N (order unverified; see booted_pid_prefix).
@@ -797,6 +803,7 @@ impl fmt::Display for UsbMode {
             UsbMode::Wtf => "wtf",
             UsbMode::Restore => "restore",
             UsbMode::Booted => "booted",
+            UsbMode::Mobile => "mobile",
             UsbMode::Billboard => "billboard",
             UsbMode::Other => "other",
         })
@@ -831,14 +838,16 @@ pub struct Device {
     /// Raw USB serial string (empty if the device exposes none). For a
     /// [`UsbMode::Kis`] device, the identity string read over KIS instead.
     pub serial: String,
-    /// The device's ECID, if known: parsed from the serial in restore modes, or
-    /// filled in for a booted Mac by [`identify`].
+    /// The device's ECID, from its USB serial or an identity query.
     pub ecid: Option<u64>,
     /// The hardware serial number (e.g. "C02XX…"), when the device exposes one:
     /// iBoot's `SRNM` in recovery mode, or the raw USB serial when booted. DFU
     /// mode usually omits it.
     pub srnm: Option<String>,
-    /// Restore-family chip identity; present in DFU/recovery/restore, else None.
+    /// The product type reported by lockdown on a running mobile device.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) product_type: Option<String>,
+    /// Chip and board from a restore-family serial or a running device's lockdown service.
     pub identity: Option<Identity>,
     /// Exact Apple marketing name (e.g. "MacBook Pro (13-inch, M1, 2020)"),
     /// looked up from the serial by [`identify`]; falls back to the model's
@@ -966,6 +975,16 @@ impl Device {
             || (self.mode == UsbMode::Recovery && self.is_ios() && self.ecid.is_some())
     }
 
+    /// Whether this is a running iPhone, iPad or iPod.
+    pub fn is_running_ios(&self) -> bool {
+        self.mode == UsbMode::Mobile && self.is_ios()
+    }
+
+    /// Whether a restore can take this running device into recovery by ECID.
+    pub fn restore_via_recovery(&self) -> bool {
+        self.is_running_ios() && self.ecid.is_some()
+    }
+
     /// A Mac in Debug USB DFU whose identity couldn't be read. It's in DFU, but
     /// restorekit can't restore it.
     pub fn kis_unreadable(&self) -> bool {
@@ -985,8 +1004,10 @@ impl Device {
     }
 
     /// Model identifier (e.g. "MacBookAir10,1"), if the model is known.
-    pub fn identifier(&self) -> Option<&'static str> {
-        self.identity.as_ref()?.model.map(|m| m.identifier)
+    pub fn identifier(&self) -> Option<&str> {
+        self.product_type
+            .as_deref()
+            .or_else(|| self.identity.as_ref()?.model.map(|m| m.identifier))
     }
 
     /// What to call this device: "Mac", "iPhone", "iPad", and so on (see
@@ -994,9 +1015,7 @@ impl Device {
     pub fn kind(&self) -> &'static str {
         match self.identifier() {
             Some(identifier) => kind(identifier),
-            // An iPhone or iPad in restore mode, or on its way down to
-            // recovery, has no model to go by, but its USB product string
-            // still names it.
+            // The USB product string may name the family before identification.
             None => match self.product.as_str() {
                 "iPhone" => "iPhone",
                 "iPad" => "iPad",
@@ -1006,10 +1025,9 @@ impl Device {
         }
     }
 
-    /// The mode to show a person: "normal" for a running device lockdownd
-    /// identified (an iPhone or iPad), else its USB mode.
+    /// The human-readable USB mode, including "normal" for a running mobile device.
     pub fn mode_label(&self) -> String {
-        if self.mode == UsbMode::Other && self.ecid.is_some() {
+        if self.mode == UsbMode::Mobile {
             "normal".to_string()
         } else {
             self.mode.to_string()
@@ -1054,10 +1072,16 @@ impl Device {
         if let Some(name) = &self.marketing_name {
             return name.clone();
         }
-        match &self.identity {
-            Some(Identity { model: Some(m), .. }) => m.name.to_string(),
-            Some(i) => format!("Unknown Mac (CPID:{:04x} BDID:{:02x})", i.cpid, i.bdid),
-            None => self.product.clone(),
+        match (&self.identity, &self.product_type) {
+            (Some(Identity { model: Some(m), .. }), _) => m.name.to_string(),
+            (_, Some(product_type)) => product_type.clone(),
+            (Some(i), _) => format!(
+                "Unknown {} (CPID:{:04x} BDID:{:02x})",
+                self.kind(),
+                i.cpid,
+                i.bdid
+            ),
+            (None, None) => self.product.clone(),
         }
     }
 }
@@ -1124,17 +1148,19 @@ fn parse_port_dfu_serial(serial: &str) -> Option<(u16, u8, u64, Option<String>, 
     Some((cpid, bdid, ecid?, None, None))
 }
 
-/// Some Macs (booted / "other" mode) expose a `CPID-ECID` USB serial like
-/// `00008103-000445E11462001E` — 8 hex CPID, a dash, then the 16-hex ECID.
-/// Pull the ECID out of it when the richer `parse_serial` finds nothing.
-fn ecid_from_usb_serial(serial: &str) -> Option<u64> {
-    let (cpid, ecid) = serial.split_once('-')?;
-    let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
-    if hex(cpid, 8) && hex(ecid, 16) {
-        u64::from_str_radix(ecid, 16).ok()
-    } else {
-        None
+/// The ECID in a CPID-ECID serial. Mobile devices can omit the dash.
+fn ecid_from_usb_serial(mode: UsbMode, serial: &str) -> Option<u64> {
+    let (cpid, tail) = serial.trim_end_matches('\0').split_at_checked(8)?;
+    let ecid = tail
+        .strip_prefix('-')
+        .or_else(|| (mode == UsbMode::Mobile).then_some(tail))?;
+    if !cpid.bytes().all(|b| b.is_ascii_hexdigit())
+        || ecid.len() != 16
+        || !ecid.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
     }
+    u64::from_str_radix(ecid, 16).ok().filter(|&id| id != 0)
 }
 
 /// Describe one USB device from the caller's own nusb enumeration, the way
@@ -1148,11 +1174,7 @@ fn ecid_from_usb_serial(serial: &str) -> Option<u64> {
 /// call it from a hotplug callback or an async task.
 pub fn from_usb(info: &nusb::DeviceInfo) -> Device {
     let apple = info.vendor_id() == APPLE_VID;
-    let mut mode = if apple {
-        UsbMode::from_pid(info.product_id())
-    } else {
-        UsbMode::Other
-    };
+    let mut mode = UsbMode::from_ids(info.vendor_id(), info.product_id());
     let serial = match mode {
         UsbMode::Kis => match crate::kis::identify(info) {
             crate::kis::Read::Serial(s) => Some(s),
@@ -1176,7 +1198,7 @@ pub fn from_usb(info: &nusb::DeviceInfo) -> Device {
     let ecid = parsed
         .as_ref()
         .map(|(_, _, ecid, _, _)| *ecid)
-        .or_else(|| apple.then(|| ecid_from_usb_serial(&serial)).flatten());
+        .or_else(|| apple.then(|| ecid_from_usb_serial(mode, &serial)).flatten());
     // The hardware serial from iBoot's SRNM (recovery), else the raw USB serial
     // for a booted Mac (which already is the Apple serial).
     let srnm = parsed
@@ -1197,6 +1219,7 @@ pub fn from_usb(info: &nusb::DeviceInfo) -> Device {
         ecid,
         srnm,
         identity,
+        product_type: None,
         marketing_name: None,
         port: None,
         billboard_svid: None,
@@ -1221,7 +1244,7 @@ fn driver_ready(info: &nusb::DeviceInfo, mode: UsbMode) -> bool {
         .driver()
         .is_some_and(|d| d.eq_ignore_ascii_case("WUDFRd") || d.eq_ignore_ascii_case("AppleKIS"));
     match mode {
-        UsbMode::Other => true,
+        UsbMode::Mobile | UsbMode::Other => true,
         _ => apple || info.open().wait().is_ok(),
     }
 }
@@ -1542,7 +1565,7 @@ pub fn wait_where(timeout: Duration, mut pred: impl FnMut(&Device) -> bool) -> R
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1772,18 +1795,22 @@ mod tests {
 
     #[test]
     fn recognizes_port_dfu_pid() {
-        assert_eq!(UsbMode::from_pid(PORT_DFU_PID), UsbMode::PortDfu);
+        assert_eq!(UsbMode::from_ids(APPLE_VID, PORT_DFU_PID), UsbMode::PortDfu);
         assert_eq!(UsbMode::PortDfu.to_string(), "port-dfu");
     }
 
     #[test]
     fn recognizes_booted_restore_and_recovery_pids() {
         for pid in 0x1901..=0x1905 {
-            assert_eq!(UsbMode::from_pid(pid), UsbMode::Booted);
+            assert_eq!(UsbMode::from_ids(APPLE_VID, pid), UsbMode::Booted);
         }
-        assert_eq!(UsbMode::from_pid(0x12ac), UsbMode::Restore);
-        assert_eq!(UsbMode::from_pid(0x1283), UsbMode::Recovery);
-        assert_eq!(UsbMode::from_pid(0x12ab), UsbMode::Other);
+        assert_eq!(UsbMode::from_ids(APPLE_VID, 0x12ac), UsbMode::Restore);
+        assert_eq!(UsbMode::from_ids(APPLE_VID, 0x1283), UsbMode::Recovery);
+        for pid in [0x1290, 0x12a7, 0x12a8, 0x12ab, 0x12af] {
+            assert_eq!(UsbMode::from_ids(APPLE_VID, pid), UsbMode::Mobile);
+        }
+        assert_eq!(UsbMode::from_ids(APPLE_VID, 0x1300), UsbMode::Other);
+        assert_eq!(UsbMode::from_ids(0x303a, 0x12ab), UsbMode::Other);
     }
 
     #[test]
@@ -1794,15 +1821,29 @@ mod tests {
     #[test]
     fn ecid_from_cpid_ecid_serial() {
         assert_eq!(
-            super::ecid_from_usb_serial("00008103-000445E11462001E"),
+            super::ecid_from_usb_serial(UsbMode::Booted, "00008103-000445E11462001E"),
             Some(0x000445E11462001E),
         );
+        let mobile = |serial| ecid_from_usb_serial(UsbMode::Mobile, serial);
+        assert_eq!(mobile("00008103000445E11462001E\0"), Some(0x445E11462001E));
+        assert_eq!(mobile("000081030000000000000000"), None);
+        assert_eq!(mobile("0000810é000445E11462001E"), None);
+        assert_eq!(
+            ecid_from_usb_serial(UsbMode::Other, "00008103000445E11462001E"),
+            None
+        );
         // Apple hardware serials and other shapes don't match.
-        assert_eq!(super::ecid_from_usb_serial("C02DQ6TPQ05P"), None);
-        assert_eq!(super::ecid_from_usb_serial("00008103-XYZ"), None);
+        assert_eq!(
+            super::ecid_from_usb_serial(UsbMode::Booted, "C02DQ6TPQ05P"),
+            None
+        );
+        assert_eq!(
+            super::ecid_from_usb_serial(UsbMode::Booted, "00008103-XYZ"),
+            None
+        );
     }
 
-    fn dev(mode: UsbMode, ecid: u64) -> Device {
+    pub(crate) fn dev(mode: UsbMode, ecid: u64) -> Device {
         Device {
             mode,
             product: "Apple Mobile Device".into(),
@@ -1815,6 +1856,7 @@ mod tests {
                 srtg: None,
                 model: lookup(0x8103, 0x26).copied(),
             }),
+            product_type: None,
             marketing_name: None,
             port: None,
             billboard_svid: None,
@@ -1844,6 +1886,56 @@ mod tests {
     }
 
     #[test]
+    fn restore_eligibility_depends_on_mode_family_and_identity() {
+        let mut d = dev(UsbMode::Mobile, 1);
+        d.identity = None;
+        assert_eq!(d.mode_label(), "normal");
+        assert!(!d.restore_via_recovery());
+        assert!(!d.ready_to_restore());
+        for (id, ios) in [
+            ("iPhone17,1", true),
+            ("iPad15,7", true),
+            ("iPod9,1", true),
+            ("AppleTV6,2", false),
+            ("Watch4,1", false),
+            ("MacBookAir10,1", false),
+        ] {
+            let model = *lookup_identifier(id).unwrap();
+            d.identity = Some(Identity {
+                cpid: model.cpid,
+                bdid: model.bdid,
+                model: Some(model),
+                srtg: None,
+            });
+            d.mode = UsbMode::Mobile;
+            d.ecid = None;
+            assert_eq!(d.is_running_ios(), ios, "{id}");
+            assert!(!d.restore_via_recovery(), "{id}");
+            d.ecid = Some(1);
+            assert_eq!(d.restore_via_recovery(), ios, "{id}");
+            assert!(!d.ready_to_restore(), "{id}");
+            d.mode = UsbMode::Recovery;
+            assert!(!d.is_running_ios(), "{id}");
+            assert!(!d.restore_via_recovery(), "{id}");
+            assert_eq!(d.ready_to_restore(), ios, "{id}");
+            d.ecid = None;
+            assert!(!d.ready_to_restore(), "{id}");
+            d.mode = UsbMode::Dfu;
+            d.ecid = Some(1);
+            assert!(d.ready_to_restore(), "{id}");
+        }
+        d.identity = None;
+        d.product_type = Some("AudioAccessory5,1".into());
+        d.mode = UsbMode::Mobile;
+        assert_eq!(d.kind(), "HomePod");
+        assert!(!d.restore_via_recovery());
+        d.mode = UsbMode::Recovery;
+        assert!(!d.ready_to_restore());
+        d.mode = UsbMode::Other;
+        assert_eq!(d.mode_label(), "other");
+    }
+
+    #[test]
     fn device_accessors() {
         let d = dev(UsbMode::Dfu, 0x1234);
         assert!(d.restorable());
@@ -1855,7 +1947,7 @@ mod tests {
 
     #[test]
     fn kis_mode_is_dfu_and_restorable_once_identified() {
-        assert_eq!(UsbMode::from_pid(KIS_PID), UsbMode::Kis);
+        assert_eq!(UsbMode::from_ids(APPLE_VID, KIS_PID), UsbMode::Kis);
         assert_eq!(UsbMode::Kis.to_string(), "kis");
         let mut d = dev(UsbMode::Kis, 3);
         assert!(d.in_dfu());

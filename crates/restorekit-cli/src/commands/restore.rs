@@ -1,14 +1,13 @@
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use indicatif::{ProgressBar, ProgressStyle};
-use restorekit::device::{self, UsbMode};
 use restorekit::progress::Event;
 use restorekit::restore::Mode;
-use restorekit::{firmware, recovery, restore, Device, Error, Result};
+use restorekit::{firmware, restore, Device, Error, Result};
 
-use super::render;
+use super::{download::firmware_identifier, render};
 
 /// Times where a restore's wall-clock goes. Each moment goes to one phase: the
 /// filesystem upload while it streams (images and firmware go out alongside
@@ -156,64 +155,27 @@ pub fn run(opts: Opts) -> Result<()> {
         .as_deref()
         .map(super::recovery::load_supervisor)
         .transpose()?;
-    // A running iPhone or iPad would sit in recovery mode while its firmware
-    // downloads, and iBoot reboots out of recovery mode after 15 idle minutes.
-    // Fetch the firmware and confirm the erase first, then take it there.
-    let mut early = None;
-    if opts.dongle.is_none() {
-        if let Some(dev) = running_ios_target(opts.ecid)? {
-            check_mode(&dev, opts.mode)?;
-            let path = fetch_firmware(&dev, &opts)?;
-            if !confirm(&dev, opts.mode, opts.yes, opts.json)? {
-                say(opts.json, "Aborted.");
-                return Ok(());
-            }
-            early = Some((dev.ecid, path));
-        }
-    }
-    let device = super::dfu::ensure_present(
+    let mut device = super::dfu::restore_target(
         opts.json,
         Duration::from_secs(120),
         opts.dongle.clone(),
         opts.ecid,
-        supervisor.as_ref(),
     )?;
-    // ensure_present picks the same device unless something else turned up
-    // ready to restore meanwhile; that one gets its own firmware and prompt.
-    let prepared = early.and_then(|(ecid, path)| (ecid == device.ecid).then_some(path));
-    restore_device(&device, opts, prepared)
-}
-
-/// The running iPhone or iPad `ensure_present` would take to recovery mode for
-/// this restore, if that's what it would do: the one with `ecid`, or with no
-/// ECID the sole one when nothing is ready to restore and no Mac or dongle is
-/// connected (see `ensure_present`).
-pub(crate) fn running_ios_target(ecid: Option<u64>) -> Result<Option<Device>> {
-    let mut devices = device::list()?;
-    device::identify(&mut devices);
-    recovery::identify(&mut devices);
-    let running = |d: &Device| d.is_ios() && d.mode == UsbMode::Other && d.ecid.is_some();
-    if let Some(e) = ecid {
-        return Ok(devices
-            .into_iter()
-            .find(|d| d.ecid == Some(e))
-            .filter(running));
+    let ecid = device.ecid.ok_or(Error::MissingEcid)?;
+    restore::ensure_free(ecid)?;
+    check_mode(&device, opts.mode)?;
+    let ipsw = fetch_firmware(&device, &opts)?;
+    if !confirm(&device, opts.mode, opts.yes, opts.json)? {
+        say(opts.json, "Aborted.");
+        return Ok(());
     }
-    let mac = devices
-        .iter()
-        .any(|d| !d.is_ios() && d.mode != UsbMode::Other);
-    if devices.iter().any(Device::ready_to_restore)
-        || mac
-        || restorekit::dongle::list().is_ok_and(|d| !d.is_empty())
-    {
-        return Ok(None);
+    // Recovery times out while idle. Wait until the firmware is on disk and
+    // take only the device the user confirmed into recovery.
+    if device.restore_via_recovery() {
+        restore::ensure_free(ecid)?;
+        device = super::recovery::to_recovery(opts.json, ecid, supervisor.as_ref())?;
     }
-    let mut running: Vec<Device> = devices.into_iter().filter(running).collect();
-    Ok(if running.len() == 1 {
-        running.pop()
-    } else {
-        None
-    })
+    restore_device(&device, ecid, &ipsw, opts)
 }
 
 /// Revive and obliterate haven't been tried on an iPhone or iPad.
@@ -239,20 +201,12 @@ fn fetch_firmware(device: &Device, opts: &Opts) -> Result<PathBuf> {
     if let Some(path) = &opts.ipsw {
         return Ok(path.clone());
     }
-    let identity = device
-        .identity
-        .as_ref()
-        .expect("restore target carries an identity");
-    let identifier = opts
-        .identifier
-        .clone()
-        .or_else(|| device.identifier().map(str::to_string))
-        .ok_or(Error::UnknownModel {
-            cpid: identity.cpid,
-            bdid: identity.bdid,
-        })?;
+    let identifier = match opts.identifier.as_deref() {
+        Some(id) => id,
+        None => firmware_identifier(device)?,
+    };
     say(json, &format!("Resolving firmware for {identifier}..."));
-    let fw = firmware::resolve(&identifier, opts.os_version.as_deref())?;
+    let fw = firmware::resolve(identifier, opts.os_version.as_deref())?;
     if json {
         render::emit_json(&Event::FirmwareResolved {
             identifier: fw.identifier.clone(),
@@ -273,31 +227,11 @@ fn fetch_firmware(device: &Device, opts: &Opts) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Restore `device`. `prepared` is firmware already fetched, with the erase
-/// already confirmed, before a running iPhone or iPad was taken to recovery.
-fn restore_device(device: &Device, opts: Opts, prepared: Option<PathBuf>) -> Result<()> {
+fn restore_device(device: &Device, ecid: u64, ipsw_path: &Path, opts: Opts) -> Result<()> {
     let json = opts.json;
-    // Every path into here (ensure_present, the picker, --ecid) selects a
-    // device in DFU or recovery mode with a parsed serial, so the ECID and
-    // identity are set.
-    let ecid = device.ecid.expect("restore target carries an ECID");
-    restore::ensure_free(ecid)?;
-    let cache = cache_dir(&opts)?;
     let mode = opts.mode;
-    check_mode(device, mode)?;
-
-    let ipsw_path = match prepared {
-        Some(path) => path,
-        None => {
-            let path = fetch_firmware(device, &opts)?;
-            if !confirm(device, mode, opts.yes, json)? {
-                say(json, "Aborted.");
-                return Ok(());
-            }
-            path
-        }
-    };
-
+    let cache = cache_dir(&opts)?;
+    restore::ensure_free(ecid)?;
     say(json, "Starting restore. Do not disconnect the target.");
     // The restore-mode USB interface needs our WinUSB forced onto it, which is
     // done by an elevated watcher the restore spawns — warn about the UAC prompt.
@@ -328,7 +262,7 @@ fn restore_device(device: &Device, opts: Opts, prepared: Option<PathBuf>) -> Res
     let mut checkpoints: Option<(Vec<String>, Vec<String>)> = None;
     let mut timer = PhaseTimer::new();
     let result = restore::restore(
-        &ipsw_path,
+        ipsw_path,
         ecid,
         Some(&cache),
         mode,
