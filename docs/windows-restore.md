@@ -9,7 +9,7 @@ gets on Windows and what's left.
 A **full restore completes** end-to-end:
 
 - CLI + desktop app build and link the full idevicerestore C stack on
-  `x86_64-pc-windows-gnu` (MSYS2/MinGW, GNU host toolchain).
+  `x86_64-pc-windows-gnullvm` (MSYS2/MinGW, LLVM-MinGW host toolchain).
 - **Detect** a cabled Mac in DFU/recovery — driverless (nusb/SetupAPI).
 - **WinUSB setup** (`restorekit setup-driver` / the app's "Set up USB access")
   binds WinUSB to the DFU/recovery product ids so libusb can open the device.

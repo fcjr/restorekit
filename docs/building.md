@@ -14,9 +14,8 @@ libimobiledevice-glue, libusbmuxd, libirecovery, libtatsu, libimobiledevice, and
 idevicerestore via autotools, libzip via CMake, plus OpenSSL/curl/zlib through
 vendored `-sys` crates. So `cargo install` / `cargo build` need **autotools, CMake,
 pkg-config, a C compiler, and libusb** present first. On Windows this specifically
-means an MSYS2 + GNU-toolchain environment — the default MSVC toolchain can't build
-an autotools stack — and libusb comes from vendored source too, since MSYS2 no
-longer packages it for MINGW64.
+means MSYS2 CLANG64 with the LLVM-MinGW Rust host. The Windows build also
+compiles the vendored libusb.
 
 Everywhere you also need a [Rust toolchain](https://rustup.rs) (stable).
 
@@ -71,39 +70,37 @@ cargo install restorekit-cli
 
 ## Windows
 
-The vendored C stack is autotools-based, so it builds under **MSYS2** with the
-**GNU** Rust toolchain — not the default `x86_64-pc-windows-msvc`. A plain
-`cargo install restorekit-cli` on stock Windows will fail; follow these steps.
+Use the LLVM-MinGW Rust host and MSYS2 CLANG64 so Rust and the native
+libraries link the Universal C Runtime.
 
-1. **Install [MSYS2](https://www.msys2.org/)** and open the **MINGW64** shell
-   (the blue icon — *not* the MSYS or UCRT64 shell; the toolchain differs).
+1. **Install [MSYS2](https://www.msys2.org/)** and open its **CLANG64** shell.
 
 2. **Install the build tools** in that shell:
 
    ```sh
    pacman -S --needed base-devel git make autoconf automake libtool \
      autoconf-archive gettext-devel pkgconf perl \
-     mingw-w64-x86_64-gcc mingw-w64-x86_64-pkgconf mingw-w64-x86_64-cmake \
-     mingw-w64-x86_64-nasm
+     mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-pkgconf mingw-w64-clang-x86_64-cmake \
+     mingw-w64-clang-x86_64-nasm
    ```
 
-3. **Add the GNU Rust toolchain** (from PowerShell, or in the MINGW64 shell if
+3. **Add the LLVM-MinGW Rust toolchain** (from PowerShell, or in the CLANG64 shell if
    `rustup` is on your `PATH`):
 
    ```sh
-   rustup toolchain install stable-x86_64-pc-windows-gnu
+   rustup toolchain install stable-x86_64-pc-windows-gnullvm
    ```
 
-4. **Build from the MINGW64 shell** so `gcc` and the autotools are on `PATH`. If
+4. **Build from the CLANG64 shell** so `clang` and the autotools are on `PATH`. If
    `cargo` isn't visible there, add your rustup bin dir first:
 
    ```sh
-   export PATH="$USERPROFILE/.cargo/bin:$PATH"
-   cargo +stable-x86_64-pc-windows-gnu install restorekit-cli \
-     --target x86_64-pc-windows-gnu
+   export PATH="$(cygpath -u "$USERPROFILE")/.cargo/bin:$PATH"
+   cargo +stable-x86_64-pc-windows-gnullvm install restorekit-cli \
+     --target x86_64-pc-windows-gnullvm
    ```
 
-   (Or run `rustup default stable-x86_64-pc-windows-gnu` once and drop the
+   (Or run `rustup default stable-x86_64-pc-windows-gnullvm` once and drop the
    `+…`/`--target` flags.)
 
 ---
