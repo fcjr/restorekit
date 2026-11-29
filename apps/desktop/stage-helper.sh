@@ -29,8 +29,8 @@ echo "staged helper-${triple}${ext}"
 # so a GNU-toolchain build still gets asked for the -msvc name at bundle
 # time. The suffix only selects the source file (the bundle ships a plain
 # helper.exe), so stage the same binary under both names.
-if [[ "$triple" == *windows-gnu* ]]; then
-  alt="${triple%-gnu}-msvc"
+if [[ "$triple" == *-windows-gnullvm ]]; then
+  alt="${triple%-gnullvm}-msvc"
   cp "${target_dir}/release/helper${ext}" \
     "src-tauri/binaries/helper-${alt}${ext}"
   echo "staged helper-${alt}${ext}"

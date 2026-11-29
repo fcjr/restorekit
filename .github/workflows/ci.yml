@@ -239,15 +239,10 @@ jobs:
           cargo build --release --locked --bin dongle-pro-v2-fw --features pd
           check dongle-pro-v2-fw "PD bench"
 
-  # Windows is a separate job (not a `test` matrix entry) because it needs the
-  # GNU toolchain and an MSYS2 MINGW64 shell: the vendored C stack is built with
-  # autotools, which can't target MSVC.
   test-windows:
     runs-on: windows-latest
     env:
-      # Full debuginfo makes GNU ld crawl linking the test binaries against the
-      # big static C stack (and bloats the target cache). Line tables keep
-      # file:line backtraces on CI failures.
+      # Keep file:line backtraces while limiting the size of the target cache.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_INCREMENTAL: 0
     steps:
@@ -255,14 +250,13 @@ jobs:
         with:
           submodules: recursive
 
-      # GNU host toolchain: build scripts link with ld, not MSVC's link.exe
-      # (which MSYS2's coreutils `link` would shadow in the MINGW64 shell).
-      - name: Install Rust toolchain (windows-gnu)
+      # Use the Rust host built for LLVM-MinGW and the Universal CRT.
+      - name: Install Rust toolchain (windows-gnullvm)
         id: toolchain
         shell: bash
         run: |
-          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --no-self-update
-          rustup default stable-x86_64-pc-windows-gnu
+          rustup toolchain install stable-x86_64-pc-windows-gnullvm --profile minimal --no-self-update
+          rustup default stable-x86_64-pc-windows-gnullvm
           echo "version=$(rustc --version | tr ' ' '-' | tr -d '()')" >> "$GITHUB_OUTPUT"
 
       - name: Hash vendored C source pins
@@ -282,9 +276,9 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: rust-ci-windows-gnu-${{ steps.toolchain.outputs.version }}-${{ steps.pins.outputs.hash }}-${{ hashFiles('crates/restorekit-sys/build.rs', 'crates/restorekit-sys/patches/**') }}-${{ hashFiles('Cargo.lock') }}
+          key: rust-ci-windows-gnullvm-${{ steps.toolchain.outputs.version }}-${{ steps.pins.outputs.hash }}-${{ hashFiles('crates/restorekit-sys/build.rs', 'crates/restorekit-sys/patches/**') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            rust-ci-windows-gnu-${{ steps.toolchain.outputs.version }}-${{ steps.pins.outputs.hash }}-${{ hashFiles('crates/restorekit-sys/build.rs', 'crates/restorekit-sys/patches/**') }}-
+            rust-ci-windows-gnullvm-${{ steps.toolchain.outputs.version }}-${{ steps.pins.outputs.hash }}-${{ hashFiles('crates/restorekit-sys/build.rs', 'crates/restorekit-sys/patches/**') }}-
 
       # The target cache above carries the staging prefix too, but it's
       # multi-GB and first in line for LRU eviction under the repo's 10 GB
@@ -298,20 +292,20 @@ jobs:
         id: c-stack
         uses: actions/cache@v4
         with:
-          path: target/x86_64-pc-windows-gnu/debug/build/restorekit-sys-*/out/staging
+          path: target/x86_64-pc-windows-gnullvm/debug/build/restorekit-sys-*/out/staging
           key: windows-c-stack-${{ steps.pins.outputs.hash }}-${{ steps.toolchain.outputs.version }}-${{ hashFiles('crates/restorekit-sys/build.rs', 'crates/restorekit-sys/patches/**', 'Cargo.lock') }}
 
       # With both caches hot, nothing runs autotools (staging markers skip the
       # C stack) or rebuilds openssl-src (the target cache has it), so the full
       # toolbox — base-devel, autotools, perl, cmake, nasm, ~835 MiB — is dead
-      # weight; install only what the warm path uses: gcc + binutils for
+      # weight; install only what the warm path uses: Clang and LLVM for
       # build.rs's cc step and the final link, pkgconf, and POSIX `patch`
       # (build.rs applies the idevicerestore patches with `patch`, not
       # `git apply`). Either cache missing falls back to the full set
       # (base-devel already bundles `patch`).
       - uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: CLANG64
           # Skip the full pacman -Syuu (~12s); the action's bundled MSYS2 base
           # is refreshed regularly, and the packages below install current
           # versions regardless. Flip back to true if pacman ever complains
@@ -319,11 +313,11 @@ jobs:
           update: false
           install: >-
             ${{ (steps.c-stack.outputs.cache-hit == 'true' && steps.rust-cache.outputs.cache-hit == 'true')
-                && 'git patch mingw-w64-x86_64-gcc mingw-w64-x86_64-pkgconf'
-                || 'base-devel git make autoconf automake libtool autoconf-archive gettext-devel pkgconf perl mingw-w64-x86_64-gcc mingw-w64-x86_64-pkgconf mingw-w64-x86_64-cmake mingw-w64-x86_64-nasm' }}
+                && 'git patch mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-pkgconf'
+                || 'base-devel git make autoconf automake libtool autoconf-archive gettext-devel pkgconf perl mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-pkgconf mingw-w64-clang-x86_64-cmake mingw-w64-clang-x86_64-nasm' }}
 
-      - name: Test (windows-gnu, static C stack under MSYS2)
+      - name: Test (windows-gnullvm, static C stack under MSYS2)
         shell: msys2 {0}
         run: |
           export PATH="/c/Users/runneradmin/.cargo/bin:$PATH"
-          cargo test --workspace --target x86_64-pc-windows-gnu
+          cargo test --workspace --target x86_64-pc-windows-gnullvm

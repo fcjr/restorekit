@@ -27,10 +27,10 @@ jobs:
             toolchain: stable
           - os: ubuntu-24.04-arm
             toolchain: stable
-          # Windows uses the GNU host toolchain — the vendored C stack is built
+          # Windows uses the LLVM-MinGW host toolchain — the vendored C stack is built
           # with autotools (no MSVC), and it's what the helper + app link against.
           - os: windows-latest
-            toolchain: stable-x86_64-pc-windows-gnu
+            toolchain: stable-x86_64-pc-windows-gnullvm
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -56,7 +56,7 @@ jobs:
         uses: msys2/setup-msys2@v2
         id: msys2
         with:
-          msystem: MINGW64
+          msystem: CLANG64
           # `update: true` runs a full `pacman -Syuu`, and on Windows pacman
           # can fail to replace a binary it can't unlink while writing the
           # rest of the package. That split perl in v0.5.9: /usr/bin/perl
@@ -69,22 +69,22 @@ jobs:
           update: false
           install: >-
             base-devel git make autoconf automake libtool autoconf-archive
-            gettext-devel pkgconf perl mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-pkgconf mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-nasm
+            gettext-devel pkgconf perl mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-pkgconf mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-nasm
 
       - name: Put the MSYS2 toolchain on PATH
         # tauri-action runs cargo in the default shell, so the C stack's autotools
-        # (sh, gcc, autoreconf, make) must be reachable on the Windows PATH.
+        # (sh, clang, autoreconf, make) must be reachable on the Windows PATH.
         # GITHUB_PATH lines are prepended with the LAST-written line taking
-        # precedence, so write usr\bin first: mingw64\bin must end up ahead of it
+        # precedence, so write usr\bin first: clang64\bin must end up ahead of it
         # so `pkg-config` is the MinGW-prefix pkgconf — the one that searches
-        # /mingw64/lib/pkgconfig and reports native library paths.
+        # /clang64/lib/pkgconfig and reports native library paths.
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           "${{ steps.msys2.outputs.msys2-location }}\usr\bin" | Out-File $env:GITHUB_PATH -Append
-          "${{ steps.msys2.outputs.msys2-location }}\mingw64\bin" | Out-File $env:GITHUB_PATH -Append
+          "${{ steps.msys2.outputs.msys2-location }}\clang64\bin" | Out-File $env:GITHUB_PATH -Append
 
       # No cache: this workflow only runs on tag refs, which can restore
       # caches from main only — and those are keyed for ci's debug builds, so
@@ -125,11 +125,7 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: "RestoreKit ${{ github.ref_name }}"
           releaseDraft: false
-          # Without --target, CLI 2.11.4 tells the bundler the triple it was
-          # itself compiled for (-msvc on Windows), so the NSIS step that adds
-          # WebView2Loader.dll for -gnu builds is skipped and the installed
-          # app can't start (#21). Fixed upstream in CLI 2.12.0.
-          args: ${{ runner.os == 'Windows' && '--target x86_64-pc-windows-gnu' || '' }}
+          args: ${{ runner.os == 'Windows' && '--target x86_64-pc-windows-gnullvm' || '' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Updater artifact signing (all platforms).
@@ -152,7 +148,7 @@ jobs:
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
-          setup="apps/desktop/src-tauri/target/x86_64-pc-windows-gnu/release/bundle/nsis/RestoreKit_${version}_x64-setup.exe"
+          setup="apps/desktop/src-tauri/target/x86_64-pc-windows-gnullvm/release/bundle/nsis/RestoreKit_${version}_x64-setup.exe"
           listing="$(7z l "$setup")"
           grep -q 'WebView2Loader\.dll' <<<"$listing" || {
             echo "::error::$setup is missing WebView2Loader.dll"

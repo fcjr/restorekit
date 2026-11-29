@@ -40,10 +40,10 @@ _dispatch workflow kind:
     gh run list --limit 3
 
 # On Windows the vendored C stack is built with autotools, which can't target
-# MSVC: cargo needs the GNU toolchain, with MinGW's binutils and the MSYS2
+# MSVC: cargo needs the LLVM-MinGW toolchain, with Clang and the MSYS2
 # tools on PATH (mirrors apps/desktop/scripts/tauri.mjs and ci.yml).
 msys2_root := env("MSYS2_ROOT", "C:/msys64")
-win_cargo_env := "PATH=\"" + msys2_root + "/mingw64/bin:" + msys2_root + "/usr/bin:$PATH\""
+win_cargo_env := "PATH=\"" + msys2_root + "/clang64/bin:" + msys2_root + "/usr/bin:$PATH\""
 
 # Run the CLI (dev build), passing arguments through
 [unix]
@@ -53,7 +53,7 @@ cli *args:
 # Run the CLI (dev build), passing arguments through
 [windows]
 cli *args:
-    {{win_cargo_env}} cargo run --target x86_64-pc-windows-gnu -p restorekit-cli -- {{args}}
+    {{win_cargo_env}} cargo run --target x86_64-pc-windows-gnullvm -p restorekit-cli -- {{args}}
 
 # Build the CLI (release)
 [unix]
@@ -63,7 +63,7 @@ cli-build:
 # Build the CLI (release)
 [windows]
 cli-build:
-    {{win_cargo_env}} cargo build --release --target x86_64-pc-windows-gnu -p restorekit-cli
+    {{win_cargo_env}} cargo build --release --target x86_64-pc-windows-gnullvm -p restorekit-cli
 
 # Run the desktop app with hot reload
 app-dev:
@@ -78,7 +78,7 @@ app-build:
 # WebView2Loader.dll, which it skips when it guesses -msvc.
 [windows]
 app-build:
-    cd apps/desktop && pnpm tauri build --target x86_64-pc-windows-gnu
+    cd apps/desktop && pnpm tauri build --target x86_64-pc-windows-gnullvm
 
 # Build a signed + notarized RestoreKit.app (config from apps/desktop/.env)
 app-build-signed:

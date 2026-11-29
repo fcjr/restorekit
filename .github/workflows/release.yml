@@ -89,7 +89,7 @@ jobs:
           path: artifacts/restorekit_${{ matrix.goos }}_${{ matrix.goarch }}
           if-no-files-found: error
 
-  # Windows builds with the GNU toolchain inside MSYS2 (the autotools C stack
+  # Windows builds with Clang inside MSYS2 (the autotools C stack
   # can't target MSVC). Uploads the same artifact shape as the `build` matrix so
   # the `release` job's GoReleaser step packages it alongside the others.
   build-windows:
@@ -101,7 +101,7 @@ jobs:
 
       - uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: CLANG64
           # Skip the full `pacman -Syuu` — it can leave a package half-upgraded
           # when Windows won't let pacman replace an in-use binary. See the
           # matching note in release-app.yml: that split MSYS2's perl and broke
@@ -119,31 +119,30 @@ jobs:
             gettext-devel
             pkgconf
             perl
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-pkgconf
-            mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-nasm
+            mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-pkgconf
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-nasm
 
-      # GNU host toolchain: build scripts link with ld, not MSVC's link.exe
-      # (which MSYS2's coreutils `link` would shadow in the MINGW64 shell).
+      # Use the Rust host built for LLVM-MinGW and the Universal CRT.
       # No cache: tag refs never hit (see the build job above).
-      - name: Install Rust toolchain (windows-gnu)
+      - name: Install Rust toolchain (windows-gnullvm)
         shell: bash
         run: |
-          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --no-self-update
-          rustup default stable-x86_64-pc-windows-gnu
+          rustup toolchain install stable-x86_64-pc-windows-gnullvm --profile minimal --no-self-update
+          rustup default stable-x86_64-pc-windows-gnullvm
 
       - name: Build (self-contained static binary)
         shell: msys2 {0}
         run: |
           export PATH="/c/Users/runneradmin/.cargo/bin:$PATH"
-          cargo build --release --locked -p restorekit-cli --target x86_64-pc-windows-gnu
+          cargo build --release --locked -p restorekit-cli --target x86_64-pc-windows-gnullvm
 
       - name: Stage artifact
         shell: msys2 {0}
         run: |
           mkdir -p "artifacts/restorekit_windows_amd64"
-          cp target/x86_64-pc-windows-gnu/release/restorekit.exe \
+          cp target/x86_64-pc-windows-gnullvm/release/restorekit.exe \
             "artifacts/restorekit_windows_amd64/restorekit.exe"
 
       - uses: actions/upload-artifact@v4

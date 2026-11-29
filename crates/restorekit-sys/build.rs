@@ -92,10 +92,7 @@ fn main() {
     // idevicerestore talks to for the restore-mode phase.
     let target_os = env::var("CARGO_CFG_TARGET_OS");
     if matches!(target_os.as_deref(), Ok("linux") | Ok("windows")) {
-        // Linux links the system libusb. MSYS2 no longer packages libusb for
-        // MINGW64, so on Windows build it from the vendored source; only the
-        // embedded usbmuxd uses it there (libirecovery talks to Windows
-        // directly), so it goes after the libimobiledevice family.
+        // The embedded Windows usbmuxd links libusb statically.
         if deps.windows {
             let rev = source_revision(&vendor.join("libusb"));
             build_autotools(&vendor.join("libusb"), "libusb", "1.0.30", &rev, &deps);
@@ -300,17 +297,6 @@ fn ensure_submodules(manifest: &Path, vendor: &Path) {
     }
 }
 
-/// Clean POSIX aclocal search path for the MSYS2 autotools.
-///
-/// Native cargo inherits `ACLOCAL_PATH` from the launching MSYS2 shell already
-/// translated to Windows form (`C:\msys64\mingw64\share\aclocal;...`). When
-/// build.rs re-enters MSYS2 via `sh`, aclocal reads that value back as a bogus
-/// `/msys64/usr/share/aclocal` prefix and dies looking for its own macros
-/// (e.g. `progtest.m4`), which aborts autoreconf. Forcing the correct POSIX
-/// dirs sidesteps the Win32↔POSIX round-trip. `/usr/share/aclocal` holds the
-/// automake/gettext macros; `/mingw64/share/aclocal` holds `pkg.m4` et al.
-const MSYS_ACLOCAL_PATH: &str = "/usr/share/aclocal:/mingw64/share/aclocal";
-
 /// Run autogen + configure + make + make install into the staging prefix.
 fn build_autotools(src: &Path, name: &str, version: &str, rev: &Option<String>, deps: &Deps) {
     let marker = deps.prefix.join(format!(".built-{name}"));
@@ -343,12 +329,14 @@ fn build_autotools(src: &Path, name: &str, version: &str, rev: &Option<String>, 
     // discovers and orders the macros robustly. Elsewhere autogen.sh is fine.
     if !src.join("configure").exists() {
         if deps.windows {
+            // MSYS2 translates an inherited ACLOCAL_PATH to Windows paths for
+            // Cargo. Let aclocal find its installed macros via its POSIX defaults.
             run(
                 Command::new("sh")
                     .arg("-c")
                     .arg("autoreconf --install --force")
                     .current_dir(src)
-                    .env("ACLOCAL_PATH", MSYS_ACLOCAL_PATH),
+                    .env_remove("ACLOCAL_PATH"),
                 &format!("{name} autoreconf"),
             );
         } else if src.join("autogen.sh").exists() {
@@ -402,15 +390,18 @@ fn build_autotools(src: &Path, name: &str, version: &str, rev: &Option<String>, 
     // A stale-timestamp maintainer-mode rebuild can re-invoke aclocal from
     // configure/make, so keep the sanitized aclocal path in scope on Windows.
     if deps.windows {
-        // Pin the host type. config.guess reports x86_64-w64-mingw32 inside the
-        // MSYS2 MINGW64 shell but x86_64-pc-mingw64 from a plain Windows shell
-        // (the desktop release builds from PowerShell), and libirecovery only
-        // picks its native Windows backend for `mingw32*`; otherwise it wants
-        // libusb, which MSYS2 no longer packages for MINGW64.
+        // libirecovery selects its native Windows backend for mingw32 hosts.
+        // Use Cargo's C and C++ toolchain even when configure can find a GCC
+        // installation elsewhere on the Windows PATH.
         configure
             .arg("--build=x86_64-w64-mingw32")
-            .arg("--host=x86_64-w64-mingw32");
-        configure.env("ACLOCAL_PATH", MSYS_ACLOCAL_PATH);
+            .arg("--host=x86_64-w64-mingw32")
+            .env("CC", deps.path(cc::Build::new().get_compiler().path()))
+            .env(
+                "CXX",
+                deps.path(cc::Build::new().cpp(true).get_compiler().path()),
+            );
+        configure.env_remove("ACLOCAL_PATH");
     }
     run(&mut configure, &format!("{name} configure"));
     if deps.windows {
@@ -428,7 +419,7 @@ fn build_autotools(src: &Path, name: &str, version: &str, rev: &Option<String>, 
         .arg(format!("-j{jobs}"))
         .args(libraries_only);
     if deps.windows {
-        make.env("ACLOCAL_PATH", MSYS_ACLOCAL_PATH);
+        make.env_remove("ACLOCAL_PATH");
     }
     run(&mut make, &format!("{name} make"));
     // libirecovery installs a udev rule to a system dir by default, which fails
@@ -442,7 +433,7 @@ fn build_autotools(src: &Path, name: &str, version: &str, rev: &Option<String>, 
         .arg(format!("udevrulesdir={}", udevdir.display()))
         .args(libraries_only);
     if deps.windows {
-        make_install.env("ACLOCAL_PATH", MSYS_ACLOCAL_PATH);
+        make_install.env_remove("ACLOCAL_PATH");
     }
     run(&mut make_install, &format!("{name} make install"));
     std::fs::write(&marker, built_from).unwrap();
@@ -459,7 +450,7 @@ fn build_autotools(src: &Path, name: &str, version: &str, rev: &Option<String>, 
 /// ```
 ///
 /// When cargo (a native Windows process) drives the build rather than the
-/// MINGW64 login shell, `*.o` reaches find expanded against the build directory
+/// MSYS2 login shell, `*.o` reaches find expanded against the build directory
 /// anyway. Quoting the pattern in the script didn't help (v0.5.11 and v0.5.12
 /// failed the same way), so the expansion happens on find's side, past any
 /// shell quoting. find then bails with "paths must precede expression", and
@@ -875,6 +866,8 @@ fn emit_link_directives(prefix: &Path) {
         // libusb (static, built into our staging prefix) plus the Win32
         // libraries it, libcurl, and OpenSSL pull in.
         println!("cargo:rustc-link-lib=static=usb-1.0");
+        // The MinGW toolchain supplies usbmuxd's monotonic clock in libwinpthread.a.
+        println!("cargo:rustc-link-lib=static:-bundle=winpthread");
         for lib in [
             "setupapi", "ole32", "ws2_32", "crypt32", "secur32", "bcrypt", "iphlpapi", "userenv",
             "advapi32", "winusb",

@@ -35,7 +35,7 @@ in parallel:
 
 - **`build`** / **`build-windows`** — compiles a self-contained binary natively
   per platform (macOS arm64/x64, Linux arm64/x64, Windows x64) and uploads each
-  as an artifact. Windows builds with the GNU toolchain inside MSYS2.
+  as an artifact. Windows builds with Clang inside MSYS2.
 - **`release`** — downloads those artifacts and runs GoReleaser to publish the
   GitHub Release (archives + checksums) and push the updated Homebrew cask and
   Scoop manifest.
@@ -58,7 +58,7 @@ The built-in `GITHUB_TOKEN` handles the GitHub Release itself (granted
 
 `release-app.yml` builds the app with `tauri-apps/tauri-action` on the same `v*`
 tags — macOS (**signed + notarized**), Linux (`.deb`/`.AppImage`), and Windows
-(NSIS installer, unsigned, built with the GNU toolchain under MSYS2). The
+(NSIS installer, unsigned, built with Clang under MSYS2). The
 privileged DFU helper is built and staged as a Tauri sidecar first
 (`apps/desktop/stage-helper.sh`); it is a no-op outside macOS.
 
@@ -136,10 +136,8 @@ The binary statically links its C stack, so building needs a C toolchain:
 
   OpenSSL, libcurl, and zlib are built from source and linked statically. The
   resulting binary depends only on `libc` and `libusb` (verified with `ldd`).
-- **Windows:** the autotools C stack needs the GNU toolchain, so builds target
-  `x86_64-pc-windows-gnu` from an [MSYS2](https://www.msys2.org/) MINGW64 shell
-  with the `-gnu` host toolchain (`rustup default stable-x86_64-pc-windows-gnu`).
-  See the README's "Building from source → Windows" for the `pacman` list.
+- **Windows:** build in MSYS2 CLANG64 with the `x86_64-pc-windows-gnullvm`
+  Rust host. See the [Windows build instructions](building.md#windows).
 
 ## Verifying locally before a release
 
