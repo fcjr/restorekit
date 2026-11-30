@@ -74,6 +74,21 @@ compiles the patched copy.
   the device starts (`RESTORE_STEP_OPERATION` plus its code, named by
   `restore_progress_string()`), and the ASR stream as its own step,
   `RESTORE_STEP_SEND_FS`, from 0 when it starts to 1 once the last chunk is out.
+- `0015-resume-recovery-uploads.patch` — when the USB connection dropped for a
+  moment while a component was being sent to iBoot, the upload failed and
+  ended the restore. iBoot keeps running, so the device comes back in recovery
+  mode, but a new pass can't pick it up: it sends iBEC to whatever is in
+  recovery mode, and an M5 that's already in iBEC doesn't boot another
+  ("Device did not disconnect. Possibly invalid iBEC"). Keep trying to reopen
+  the device by ECID, starting no new try after 30 seconds (an open that's
+  under way can take longer). If it's in the same mode with the same ApNonce,
+  send the component again from the start, up to 3 attempts. Without an
+  ApNonce to compare, don't retry, as the device may have rebooted. Only
+  failed uploads are retried. iBoot may already have run a command, and
+  loading RestoreDCP twice reboots an M5. Stop at the first component that
+  fails, so reconnecting doesn't load the ones after it. Uploads in recovery
+  mode no longer hold the device event lock, so the drop's events are handled
+  then and not taken for iBEC or the kernel booting.
 
 ## libimobiledevice-glue
 

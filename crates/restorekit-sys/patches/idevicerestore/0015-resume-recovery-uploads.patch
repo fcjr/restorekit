@@ -1,0 +1,208 @@
+diff --git a/src/dfu.c b/src/dfu.c
+index caa2660..62740f2 100644
+--- a/src/dfu.c
++++ b/src/dfu.c
+@@ -229,7 +229,17 @@ int dfu_send_component(struct idevicerestore_client_t* client, plist_t build_ide
+ 	logger(LL_INFO, "Sending %s (%zu bytes)...\n", component, size);
+ 
+ 	register_progress('DFUP', "Uploading");
+-	irecv_error_t err = irecv_send_buffer(client->dfu->client, data, size, IRECV_SEND_OPT_DFU_NOTIFY_FINISH);
++	int mode = 0;
++	irecv_error_t err;
++	irecv_get_mode(client->dfu->client, &mode);
++	if (mode == IRECV_K_DFU_MODE) {
++		err = irecv_send_buffer(client->dfu->client, data, size, IRECV_SEND_OPT_DFU_NOTIFY_FINISH);
++	} else {
++		/* Only an upload in DFU mode boots the device and needs the caller's lock. */
++		mutex_unlock(&client->device_event_mutex);
++		err = recovery_send_buffer(client, &client->dfu->client, dfu_progress_callback, data, size);
++		mutex_lock(&client->device_event_mutex);
++	}
+ 	finalize_progress('DFUP');
+ 	if (err != IRECV_E_SUCCESS) {
+ 		logger(LL_ERROR, "Unable to send %s component: %s\n", component, irecv_strerror(err));
+@@ -461,6 +471,8 @@ int dfu_send_iboot_stage1_components(struct idevicerestore_client_t* client, pli
+ 			if (dfu_send_component_and_command(client, build_identity, key, "firmware") < 0) {
+ 				logger(LL_ERROR, "Unable to send component '%s' to device.\n", key);
+ 				err++;
++				free(key);
++				break;
+ 			}
+ 		}
+ 		free(key);
+diff --git a/src/recovery.c b/src/recovery.c
+index b843f1e..408c292 100644
+--- a/src/recovery.c
++++ b/src/recovery.c
+@@ -24,6 +24,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <time.h>
+ #include <unistd.h>
+ #include <libirecovery.h>
+ #include <libimobiledevice/restore.h>
+@@ -246,6 +247,98 @@ int recovery_enter_restore(struct idevicerestore_client_t* client, plist_t build
+ 	return 0;
+ }
+ 
++/* Reopen a device that dropped off USB, if it's still running the same iBoot.
++ * One that rebooted has lost what it was sent, and normally has a new ApNonce
++ * or is in another mode. */
++static int recovery_reopen(struct idevicerestore_client_t* client, irecv_client_t* recovery, irecv_event_cb_t progress_cb)
++{
++	int mode = 0;
++	/* For starting a try. An open that's under way isn't cut short, and one on
++	 * a hung device can take over a minute. */
++	time_t deadline = time(NULL) + 30;
++
++	irecv_get_mode(*recovery, &mode);
++	irecv_close(*recovery);
++	*recovery = NULL;
++
++	while (time(NULL) < deadline && !(client->flags & FLAG_QUIT)) {
++		sleep(2);
++
++		/* Don't wait for irecv_event_cb() first. Over Debug USB, a device in
++		 * recovery mode isn't reported until it has been opened. */
++		if (irecv_open_with_ecid(recovery, client->ecid) != IRECV_E_SUCCESS) {
++			*recovery = NULL;
++			continue;
++		}
++
++		int new_mode = 0;
++		irecv_get_mode(*recovery, &new_mode);
++		const struct irecv_device_info* info = irecv_get_device_info(*recovery);
++		int same_nonce = (int)info->ap_nonce_size == client->nonce_size && memcmp(info->ap_nonce, client->nonce, client->nonce_size) == 0;
++		if (new_mode == mode && same_nonce) {
++			/* irecv_event_cb() has to see the device come back before it's sent
++			 * anything, or that would be taken for it booting what it's sent.
++			 * Reopening it over Debug USB can report it again. */
++			sleep(1);
++			mutex_lock(&client->device_event_mutex);
++			while (client->mode != MODE_RECOVERY && time(NULL) < deadline && !(client->flags & FLAG_QUIT)) {
++				cond_wait_timeout(&client->device_event_cond, &client->device_event_mutex, 1000);
++			}
++			int reported = (client->mode == MODE_RECOVERY);
++			mutex_unlock(&client->device_event_mutex);
++			if (reported) {
++				irecv_event_subscribe(*recovery, IRECV_PROGRESS, progress_cb, NULL);
++				return 0;
++			}
++		}
++
++		/* A device that's gone can still be opened until the host notices, but
++		 * its ApNonce can't be read. */
++		int rebooted = (new_mode != mode || (!same_nonce && info->ap_nonce));
++		irecv_close(*recovery);
++		*recovery = NULL;
++		if (rebooted) {
++			logger(LL_ERROR, "Device has rebooted\n");
++			return -1;
++		}
++	}
++
++	if (!(client->flags & FLAG_QUIT)) {
++		logger(LL_ERROR, "Unable to reconnect to device in recovery mode\n");
++	}
++	return -1;
++}
++
++#define RECOVERY_SEND_ATTEMPTS 3
++
++/* Send data to a device in recovery mode. iBoot doesn't check it until the
++ * command that follows, so an upload that fails normally means the USB
++ * connection dropped. iBoot keeps running through that and starts over with the
++ * next upload, so reconnect and send the data again. A command isn't safe to
++ * repeat like that, since iBoot may already have run it: loading RestoreDCP
++ * twice reboots an M5. Without an ApNonce, nothing shows whether the device
++ * rebooted, so don't retry at all.
++ *
++ * Call without device_event_mutex held, so irecv_event_cb() can run. */
++irecv_error_t recovery_send_buffer(struct idevicerestore_client_t* client, irecv_client_t* recovery, irecv_event_cb_t progress_cb, void* data, size_t size)
++{
++	if (!*recovery) {
++		return IRECV_E_NO_DEVICE;
++	}
++
++	int attempt;
++	irecv_error_t err = irecv_send_buffer(*recovery, data, size, 0);
++	for (attempt = 1; err != IRECV_E_SUCCESS && client->ecid && client->nonce && !(client->flags & FLAG_QUIT) && attempt < RECOVERY_SEND_ATTEMPTS; attempt++) {
++		logger(LL_WARNING, "Upload failed (attempt %d of %d): %s; reconnecting to retry\n", attempt, RECOVERY_SEND_ATTEMPTS, irecv_strerror(err));
++		if (recovery_reopen(client, recovery, progress_cb) < 0) {
++			break;
++		}
++		err = irecv_send_buffer(*recovery, data, size, 0);
++	}
++
++	return err;
++}
++
+ int recovery_send_ticket(struct idevicerestore_client_t* client)
+ {
+ 	if (!client->tss) {
+@@ -261,7 +354,7 @@ int recovery_send_ticket(struct idevicerestore_client_t* client)
+ 	}
+ 
+ 	logger(LL_INFO, "Sending APTicket (%d bytes)\n", size);
+-	irecv_error_t err = irecv_send_buffer(client->recovery->client, data, size, 0);
++	irecv_error_t err = recovery_send_buffer(client, &client->recovery->client, recovery_progress_callback, data, size);
+ 	free(data);
+ 	if (err != IRECV_E_SUCCESS) {
+ 		logger(LL_ERROR, "Unable to send APTicket: %s\n", irecv_strerror(err));
+@@ -317,7 +410,7 @@ int recovery_send_component(struct idevicerestore_client_t* client, plist_t buil
+ 
+ 	// FIXME: Did I do this right????
+ 	register_progress('RECV', "Uploading");
+-	err = irecv_send_buffer(client->recovery->client, data, size, 0);
++	err = recovery_send_buffer(client, &client->recovery->client, recovery_progress_callback, data, size);
+ 	free(data);
+ 	finalize_progress('RECV');
+ 	if (err != IRECV_E_SUCCESS) {
+@@ -357,7 +450,11 @@ int recovery_send_ibec(struct idevicerestore_client_t* client, plist_t build_ide
+ 		}
+ 	}
+ 
+-	if (recovery_send_component(client, build_identity, component) < 0) {
++	/* The caller's lock is for the wait after "go". */
++	mutex_unlock(&client->device_event_mutex);
++	int ret = recovery_send_component(client, build_identity, component);
++	mutex_lock(&client->device_event_mutex);
++	if (ret < 0) {
+ 		logger(LL_ERROR, "Unable to send %s to device.\n", component);
+ 		return -1;
+ 	}
+@@ -446,6 +543,8 @@ int recovery_send_loaded_by_iboot(struct idevicerestore_client_t* client, plist_
+ 				if (recovery_send_component_and_command(client, build_identity, key, "firmware") < 0) {
+ 					logger(LL_ERROR, "Unable to send component '%s' to device.\n", key);
+ 					err++;
++					free(key);
++					break;
+ 				}
+ 			}
+ 		}
+@@ -502,7 +601,11 @@ int recovery_send_kernelcache(struct idevicerestore_client_t* client, plist_t bu
+ 		}
+ 	}
+ 
+-	if (recovery_send_component(client, build_identity, component) < 0) {
++	/* The caller's lock is for the wait after "bootx". */
++	mutex_unlock(&client->device_event_mutex);
++	int ret = recovery_send_component(client, build_identity, component);
++	mutex_lock(&client->device_event_mutex);
++	if (ret < 0) {
+ 		logger(LL_ERROR, "Unable to send %s to device.\n", component);
+ 		return -1;
+ 	}
+diff --git a/src/recovery.h b/src/recovery.h
+index d7413e0..0234f41 100644
+--- a/src/recovery.h
++++ b/src/recovery.h
+@@ -43,6 +43,7 @@ struct recovery_client_t {
+ int recovery_client_new(struct idevicerestore_client_t* client);
+ void recovery_client_free(struct idevicerestore_client_t* client);
+ int recovery_enter_restore(struct idevicerestore_client_t* client, plist_t build_identity);
++irecv_error_t recovery_send_buffer(struct idevicerestore_client_t* client, irecv_client_t* recovery, irecv_event_cb_t progress_cb, void* data, size_t size);
+ int recovery_send_component(struct idevicerestore_client_t* client, plist_t build_identity, const char* component);
+ int recovery_send_component_and_command(struct idevicerestore_client_t* client, plist_t build_identity, const char* component, const char* command);
+ int recovery_send_ibec(struct idevicerestore_client_t* client, plist_t build_identity);
