@@ -8,6 +8,7 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "log.h"
 
@@ -19,11 +20,26 @@ void restorekit_log_capture(int level, const char *msg);
 
 static void restorekit_log_trampoline(enum loglevel level, const char *fmt, va_list ap)
 {
-	/* Large enough to hold a full CHECKPOINT_RAW line (the exact checkpoint
-	 * plist serialized to XML on one logger call); longer messages truncate. */
-	char buf[65536];
-	vsnprintf(buf, sizeof(buf), fmt, ap);
-	restorekit_log_capture((int)level, buf);
+	/* Most messages fit in buf. Some are far longer, such as the restore log a
+	 * device sends when its restore fails, and they end with what matters. */
+	char buf[4096] = "";
+	char *msg = buf;
+	va_list again;
+
+	va_copy(again, ap);
+	int len = vsnprintf(buf, sizeof(buf), fmt, ap);
+	if (len >= (int)sizeof(buf)) {
+		char *whole = malloc((size_t)len + 1);
+		if (whole) {
+			vsnprintf(whole, (size_t)len + 1, fmt, again);
+			msg = whole;
+		}
+	}
+	va_end(again);
+
+	restorekit_log_capture((int)level, msg);
+	if (msg != buf)
+		free(msg);
 }
 
 void restorekit_install_log_capture(void)

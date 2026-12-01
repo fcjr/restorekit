@@ -493,4 +493,22 @@ mod tests {
         assert!(!tail.contains("info line"));
         assert!(!tail.contains("verbose noise"));
     }
+
+    #[test]
+    fn long_messages_are_captured_whole() {
+        extern "C" {
+            fn logger(level: c_int, fmt: *const c_char, ...);
+        }
+        let text = CString::new("x".repeat(100_000)).unwrap();
+        let lengths = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen = lengths.clone();
+        init_progress();
+        unsafe { restorekit_install_log_capture() };
+        set_log_sink(Some(Box::new(move |_, line| {
+            seen.lock().unwrap().push(line.len());
+        })));
+        unsafe { logger(LL_INFO, c"%s end\n".as_ptr(), text.as_ptr()) };
+        set_log_sink(None);
+        assert!(lengths.lock().unwrap().contains(&(100_000 + " end".len())));
+    }
 }
