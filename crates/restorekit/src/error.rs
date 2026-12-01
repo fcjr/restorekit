@@ -153,6 +153,12 @@ pub enum Error {
     #[error("restore failed (exit {status}); last output:\n{log_tail}")]
     RestoreFailed { status: i32, log_tail: String },
 
+    #[error("the device reported that the restore failed: {status}; last output:\n{log_tail}")]
+    DeviceReportedFailure {
+        status: crate::restore::DeviceStatus,
+        log_tail: String,
+    },
+
     #[error("could not determine home directory")]
     NoHomeDir,
 

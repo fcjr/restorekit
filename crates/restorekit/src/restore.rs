@@ -66,6 +66,37 @@ impl Obliteration {
     }
 }
 
+/// The final status the restore OS sends. 0 means the restore finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceStatus(pub u64);
+
+impl DeviceStatus {
+    /// idevicerestore's name for the failure, where it has one.
+    pub fn name(self) -> Option<&'static str> {
+        Some(match self.0 {
+            u64::MAX => "Verification Error",
+            6 => "Disk Failure",
+            14 => "Fail",
+            27 => "Failed to mount filesystems",
+            50 | 51 => "Failed to load SEP Firmware",
+            53 => "Failed to recover FDR data",
+            1015 => "X-Gold Baseband Update Failed",
+            _ => return None,
+        })
+    }
+}
+
+impl std::fmt::Display for DeviceStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Apple's codes are signed: 0xFFFFFFFFFFFFFFFF is -1.
+        let code = self.0 as i64;
+        match self.name() {
+            Some(name) => write!(f, "{name} ({code})"),
+            None => write!(f, "status {code}"),
+        }
+    }
+}
+
 /// Accumulates obliteration signals seen in the restore log stream. Failure
 /// dominates success; the first line of each kind is kept as evidence.
 #[derive(Default)]
@@ -373,7 +404,8 @@ pub fn preflight() -> Result<()> {
 ///
 /// This links libidevicerestore statically; there is no external binary.
 /// Transient transport failures (dropped USB writes) are retried a bounded
-/// number of times, re-running the restore from device detection.
+/// number of times, re-running the restore from device detection. A failure
+/// the device reports is not retried.
 pub fn restore(
     ipsw: &Path,
     ecid: u64,
@@ -472,6 +504,20 @@ fn run(
             }
             Err(e) => return Err(with_failure_hint(e)),
         }
+    }
+}
+
+/// Why a pass failed: the failure the device reported, if any, or else
+/// idevicerestore's own error.
+fn failure(rc: i32, device: Option<DeviceStatus>, log_tail: String) -> Error {
+    match device {
+        Some(status) if status != DeviceStatus(0) => {
+            Error::DeviceReportedFailure { status, log_tail }
+        }
+        _ => Error::RestoreFailed {
+            status: rc,
+            log_tail,
+        },
     }
 }
 
@@ -648,10 +694,11 @@ fn run_once(
                         } else {
                             tail
                         };
-                        Err(Error::RestoreFailed {
-                            status: rc,
-                            log_tail,
-                        })
+                        let mut status = 0;
+                        let device = (sys::idevicerestore_get_final_status(client, &mut status)
+                            == 0)
+                            .then_some(DeviceStatus(status));
+                        Err(failure(rc, device, log_tail))
                     }
                 })();
 
@@ -725,6 +772,30 @@ mod tests {
         assert!(matches!(s.result(), Obliteration::Confirmed { .. }));
         s.observe("failed to format effaceable storage");
         assert!(matches!(s.result(), Obliteration::Failed { .. }));
+    }
+
+    #[test]
+    fn a_failure_the_device_reports_is_not_retried() {
+        let tail = || "Could not read data (-2). Aborting.".to_string();
+        let reported = failure(-11, Some(DeviceStatus(6)), tail());
+        assert!(reported.to_string().contains("Disk Failure (6)"));
+        assert!(!is_transient_failure(&reported));
+        // The connection dropped before the device reported anything.
+        assert!(is_transient_failure(&failure(-11, None, tail())));
+        // The device finished, then a request on the host failed.
+        assert!(matches!(
+            failure(-14, Some(DeviceStatus(0)), tail()),
+            Error::RestoreFailed { status: -14, .. }
+        ));
+    }
+
+    #[test]
+    fn device_statuses_use_idevicerestore_names() {
+        assert_eq!(
+            DeviceStatus(u64::MAX).to_string(),
+            "Verification Error (-1)"
+        );
+        assert_eq!(DeviceStatus(1234).to_string(), "status 1234");
     }
 
     #[test]
