@@ -1334,7 +1334,9 @@ pub fn wait(target: Target, timeout: Duration) -> Result<Device> {
 ///   config code (network, cached per serial).
 /// - **ECID** (booted Macs): advertised in a platform-capability descriptor in
 ///   the USB BOS descriptor (the value macOS also exposes as
-///   `UsbAppleDeviceECID`), read with a standard `GET_DESCRIPTOR` request.
+///   `UsbAppleDeviceECID`), read with a standard `GET_DESCRIPTOR` request. A
+///   running MacBook Neo's USB device reports USB 2.0 and stalls that request,
+///   so macOS hosts ask `remoted` instead (`remote_ecids`).
 ///
 /// Best-effort: a device we can't open keeps `ecid == None` (the ECID is then
 /// free from the USB serial once the Mac enters DFU or recovery); the model
@@ -1361,6 +1363,9 @@ pub fn identify(devices: &mut [Device]) {
         return;
     };
     let apple: Vec<nusb::DeviceInfo> = infos.filter(|i| i.vendor_id() == APPLE_VID).collect();
+    // Read at most once, and only if a Mac's BOS descriptor gives no ECID.
+    #[cfg(target_os = "macos")]
+    let remote = std::cell::LazyCell::new(remote_ecids);
     for d in devices.iter_mut() {
         if !needs(d) {
             continue;
@@ -1387,6 +1392,10 @@ pub fn identify(devices: &mut [Device]) {
         d.marketing_name = apple_marketing_name(&d.serial);
         if d.ecid.is_none() {
             d.ecid = read_ecid(info);
+        }
+        #[cfg(target_os = "macos")]
+        if d.ecid.is_none() {
+            d.ecid = remote.get(d.serial.as_str()).copied();
         }
     }
 }
@@ -1464,6 +1473,82 @@ pub fn read_ecid(info: &nusb::DeviceInfo) -> Option<u64> {
         return None;
     }
     ecid_from_bos(&read_bos(&info.open().wait().ok()?)?)
+}
+
+/// The ECIDs macOS has for the running Macs connected to it over USB, by their
+/// USB serial number.
+///
+/// macOS's `remoted` connects to each Mac over a private USB network link,
+/// which needs no pairing, and keeps what the Mac reports, including its ECID
+/// (`UniqueChipID`). This asks `remoted`, through `remotectl`, because
+/// connecting to the Mac directly would replace `remoted`'s connection. Empty
+/// if `remotectl` fails or doesn't finish within a second.
+#[cfg(target_os = "macos")]
+pub fn remote_ecids() -> std::collections::HashMap<String, u64> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let Ok(mut child) = Command::new("/usr/libexec/remotectl")
+        .arg("dumpstate")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return Default::default();
+    };
+    // Read while it runs, since the output can be larger than the pipe.
+    let stdout = child.stdout.take();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut state = Vec::new();
+        let read = stdout.map(|mut stdout| stdout.read_to_end(&mut state));
+        let _ = sender.send(matches!(read, Some(Ok(_))).then_some(state));
+    });
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let state = receiver
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()
+        .flatten();
+    let finished = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    state
+        .filter(|_| finished)
+        .and_then(|state| String::from_utf8(state).ok())
+        .map(|state| parse_remote_ecids(&state))
+        .unwrap_or_default()
+}
+
+/// Parse `remotectl dumpstate`. Each device starts on an unindented line, with
+/// its properties listed below it as `name => value`. Only a device on USB has
+/// a USB serial number.
+#[cfg(any(target_os = "macos", test))]
+fn parse_remote_ecids(state: &str) -> std::collections::HashMap<String, u64> {
+    let mut ecids = std::collections::HashMap::new();
+    let (mut serial, mut ecid) = (None, None);
+    for line in state.lines() {
+        if !line.starts_with(char::is_whitespace) {
+            (serial, ecid) = (None, None);
+        }
+        match line.trim().split_once(" => ") {
+            Some(("USBSerialNumber", value)) => serial = Some(value),
+            Some(("UniqueChipID", value)) => ecid = value.parse().ok().filter(|&ecid| ecid != 0),
+            _ => continue,
+        }
+        if let (Some(serial), Some(ecid)) = (serial, ecid) {
+            ecids.insert(serial.to_string(), ecid);
+        }
+    }
+    ecids
 }
 
 /// Fill in each billboard device's advertised alternate-mode SVID by opening it
@@ -1567,6 +1652,49 @@ pub fn wait_where(timeout: Duration, mut pred: impl FnMut(&Device) -> bool) -> R
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn remote_ecids_keep_each_device_apart() {
+        // Neither this Mac nor one that's the USB host has a USB serial number.
+        let state = "\
+Local device
+\tUUID: 00000000-1111-2222-3333-444444444444
+\tProperties: {
+\t\tSerialNumber => C02AAAAAAAAA
+\t\tUniqueChipID => 1
+\t}
+Found ncm-16 (ncm-device)
+\tState: connected (connectable)
+\tProperties: {
+\t\tLocationID => 1114112
+\t\tSerialNumber => C02BBBBBBBBB
+\t\tUniqueChipID => 7449353261056
+\t\tUSBSerialNumber => C02BBBBBBBBB
+\t}
+Found ncmhost-1 (ncm-host)
+\tProperties: {
+\t\tSerialNumber => C02CCCCCCCCC
+\t\tUniqueChipID => 2
+\t}
+Found ncm-17 (ncm-device)
+\tProperties: {
+\t\tUSBSerialNumber => C02DDDDDDDDD
+\t\tUniqueChipID => 3
+\t}
+Found ncm-18 (ncm-device)
+\tProperties: {
+\t\tUSBSerialNumber => C02EEEEEEEEE
+\t}
+";
+        assert_eq!(
+            parse_remote_ecids(state),
+            std::collections::HashMap::from([
+                ("C02BBBBBBBBB".to_string(), 7_449_353_261_056),
+                ("C02DDDDDDDDD".to_string(), 3),
+            ])
+        );
+        assert!(parse_remote_ecids("").is_empty());
+    }
 
     #[test]
     fn lookup_m1_air() {
