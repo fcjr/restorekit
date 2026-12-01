@@ -90,7 +90,7 @@ pub use dongle::{Connection, Dongle, DongleHandle, DongleStatus, DongleTarget, P
 pub use error::{Error, Result};
 pub use firmware::Firmware;
 pub use progress::Event;
-pub use restore::{Mode, Obliteration};
+pub use restore::{DeviceStatus, Mode, Obliteration};
 
 /// Re-exported for [`device::from_usb`] and [`device::forget_absent`], which
 /// take its types.
