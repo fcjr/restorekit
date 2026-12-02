@@ -39,6 +39,9 @@ const ENABLE_B: u32 = 0x01;
 const HEADER_LEN: usize = 12;
 /// Size of the device-info block the GET_INFO reply carries after its header.
 const INFO_LEN: usize = 0x300;
+/// "RSM1", which starts the block outside DFU. It then holds the RSM channels
+/// of whatever the Mac is running, such as macOS or iBoot.
+const RSM_MAGIC: [u8; 4] = 0x5253_4d31_u32.to_le_bytes();
 /// Offset of the embedded USB device descriptor inside the info block.
 const DESCRIPTOR_OFFSET: usize = 64;
 /// `iSerialNumber` within a USB device descriptor.
@@ -54,9 +57,9 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) enum Read {
     /// In DFU: the identity string (`CPID:… ECID:…`).
     Serial(String),
-    /// It answered, but with no info block: the chip isn't in DFU (e.g. a
-    /// booted device with Debug USB switched on at its port), so there's no
-    /// identity to read.
+    /// It answered, but with no info block, or with RSM channels in its place:
+    /// the chip isn't in DFU (e.g. a booted device with Debug USB switched on
+    /// at its port), so there's no identity to read.
     NotInDfu,
     /// The request itself failed.
     Failed,
@@ -74,8 +77,9 @@ const ARRIVAL_GRACE: Duration = Duration::from_secs(3);
 /// add the time Windows recorded this arrival.
 type Arrival = (nusb::DeviceId, u64);
 
-/// When each KIS device was first seen, and its identity once read.
-type Seen = HashMap<Arrival, (Instant, Option<String>)>;
+/// When each KIS device was first seen, and what it last answered: its identity,
+/// or that it isn't in DFU.
+type Seen = HashMap<Arrival, (Instant, Option<Read>)>;
 
 /// `None` when Windows won't say when the device arrived: its identity then
 /// isn't cached, rather than risk handing it to the next Mac at that port.
@@ -138,30 +142,41 @@ pub(crate) fn forget_absent(present: &[nusb::DeviceId]) {
 pub(crate) fn identify(info: &nusb::DeviceInfo) -> Read {
     let seen = seen();
     let arrival = arrival(info);
-    let first_seen = match arrival {
+    let (first_seen, last) = match arrival {
         Some(arrival) => {
             let mut seen = seen.lock().unwrap();
             let entry = seen.entry(arrival).or_insert((Instant::now(), None));
-            if let Some(serial) = &entry.1 {
+            if let Some(Read::Serial(serial)) = &entry.1 {
                 return Read::Serial(serial.clone());
             }
-            entry.0
+            (entry.0, entry.1.clone())
         }
-        None => Instant::now(),
+        None => (Instant::now(), None),
     };
     let read = loop {
-        let read = read(info);
+        let read = settle(read(info), last.as_ref());
         if read != Read::Failed || first_seen.elapsed() >= ARRIVAL_GRACE {
             break read;
         }
         std::thread::sleep(Duration::from_millis(250));
     };
-    if let (Read::Serial(serial), Some(arrival)) = (&read, arrival) {
+    if let (Read::Serial(_) | Read::NotInDfu, Some(arrival)) = (&read, arrival) {
         seen.lock()
             .unwrap()
-            .insert(arrival, (first_seen, Some(serial.clone())));
+            .insert(arrival, (first_seen, Some(read.clone())));
     }
     read
+}
+
+/// What a read says, given what the device last answered. A Mac enters DFU
+/// by restarting, which brings its Debug USB device up again as a new arrival,
+/// so a device that answered it isn't in DFU still isn't when it stops
+/// answering: it's leaving.
+fn settle(read: Read, last: Option<&Read>) -> Read {
+    match (read, last) {
+        (Read::Failed, Some(Read::NotInDfu)) => Read::NotInDfu,
+        (read, _) => read,
+    }
 }
 
 fn read(info: &nusb::DeviceInfo) -> Read {
@@ -186,9 +201,10 @@ fn read(info: &nusb::DeviceInfo) -> Read {
 }
 
 /// A full reply carries the 0x300-byte info block; a short one (just the
-/// header and the size/status trailer) means the device has none to give.
+/// header and the size/status trailer) means the device has none to give, as
+/// do RSM channels in the block's place.
 fn classify(reply: &[u8]) -> Read {
-    if reply.len() < HEADER_LEN + INFO_LEN {
+    if reply.len() < HEADER_LEN + INFO_LEN || reply[HEADER_LEN..].starts_with(&RSM_MAGIC) {
         return Read::NotInDfu;
     }
     match serial_from_info(&reply[HEADER_LEN..]) {
@@ -986,6 +1002,22 @@ mod tests {
         ];
         assert_eq!(classify(&reply), Read::NotInDfu);
         assert_eq!(classify(&[0u8; HEADER_LEN + INFO_LEN + 8]), Read::Failed);
+    }
+
+    #[test]
+    fn a_device_that_was_not_in_dfu_is_leaving_when_it_fails() {
+        assert_eq!(settle(Read::Failed, Some(&Read::NotInDfu)), Read::NotInDfu);
+        assert_eq!(settle(Read::Failed, None), Read::Failed);
+        let serial = Read::Serial("CPID:8140 BDID:64 ECID:001A2B3C4D5E6F70".into());
+        assert_eq!(settle(serial.clone(), Some(&Read::NotInDfu)), serial);
+    }
+
+    #[test]
+    fn rsm_channels_mean_not_in_dfu() {
+        // The start of what a MacBook Neo running macOS answered.
+        let mut reply = vec![0u8; HEADER_LEN + INFO_LEN + 8];
+        reply[HEADER_LEN..HEADER_LEN + 8].copy_from_slice(b"1MSR\x01\x00\x01\x00");
+        assert_eq!(classify(&reply), Read::NotInDfu);
     }
 
     #[test]
