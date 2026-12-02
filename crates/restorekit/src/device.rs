@@ -1363,7 +1363,8 @@ pub fn identify(devices: &mut [Device]) {
         return;
     };
     let apple: Vec<nusb::DeviceInfo> = infos.filter(|i| i.vendor_id() == APPLE_VID).collect();
-    // Read at most once, and only if a Mac's BOS descriptor gives no ECID.
+    // Read at most once, and only if a Mac's BOS descriptor gives no ECID and
+    // none was found for it before.
     #[cfg(target_os = "macos")]
     let remote = std::cell::LazyCell::new(remote_ecids);
     for d in devices.iter_mut() {
@@ -1395,9 +1396,25 @@ pub fn identify(devices: &mut [Device]) {
         }
         #[cfg(target_os = "macos")]
         if d.ecid.is_none() {
-            d.ecid = remote.get(d.serial.as_str()).copied();
+            d.ecid = remote_ecid(&d.serial, || remote.get(d.serial.as_str()).copied());
         }
     }
+}
+
+/// A Mac's ECID from [`remote_ecids`], remembered once found since it never
+/// changes, so polling (the desktop app's device list) stops running
+/// `remotectl` for that Mac. `lookup` runs only when there's nothing cached.
+#[cfg(target_os = "macos")]
+fn remote_ecid(serial: &str, lookup: impl FnOnce() -> Option<u64>) -> Option<u64> {
+    use std::sync::{Mutex, OnceLock};
+    static FOUND: OnceLock<Mutex<std::collections::HashMap<String, u64>>> = OnceLock::new();
+    let found = FOUND.get_or_init(Default::default);
+    if let Some(&ecid) = found.lock().unwrap().get(serial) {
+        return Some(ecid);
+    }
+    let ecid = lookup()?;
+    found.lock().unwrap().insert(serial.to_string(), ecid);
+    Some(ecid)
 }
 
 /// The exact Apple marketing name for a Mac serial, from Apple's config-code
@@ -1652,6 +1669,15 @@ pub fn wait_where(timeout: Duration, mut pred: impl FnMut(&Device) -> bool) -> R
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn remote_ecid_is_looked_up_until_found() {
+        let serial = "C02TESTCACHE";
+        assert_eq!(remote_ecid(serial, || None), None);
+        assert_eq!(remote_ecid(serial, || Some(42)), Some(42));
+        assert_eq!(remote_ecid(serial, || panic!("looked up again")), Some(42));
+    }
 
     #[test]
     fn remote_ecids_keep_each_device_apart() {
