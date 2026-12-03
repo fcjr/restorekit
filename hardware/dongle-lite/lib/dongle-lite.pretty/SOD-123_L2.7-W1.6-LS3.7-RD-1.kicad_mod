@@ -35,7 +35,7 @@
 	(fp_poly (pts (xy 0.406400 0.406400) (xy 0.406400 -0.406400) (xy -0.177800 0.000000) (xy 0.406400 0.406400)) (stroke (width 0) (type solid)) (fill solid) (layer "F.SilkS"))
 	(fp_poly (pts (xy -1.501572 -0.977011) (xy -1.501572 -0.606958) (xy -1.806397 -0.606958) (xy -1.806397 -0.977011) (xy -1.501572 -0.977011)) (stroke (width 0) (type solid)) (fill solid) (layer "F.SilkS"))
 	(fp_poly (pts (xy -1.501572 0.977011) (xy -1.501572 0.606984) (xy -1.806397 0.606984) (xy -1.806397 0.977011) (xy -1.501572 0.977011)) (stroke (width 0) (type solid)) (fill solid) (layer "F.SilkS"))
-	(model "dongle-lite.3dshapes/SOD-123_L2.7-W1.6-LS3.7-RD-1.wrl"
+	(model "${KIPRJMOD}/lib/dongle-lite.3dshapes/SOD-123_L2.7-W1.6-LS3.7-RD-1.wrl"
 		(offset (xyz 0.000 0.000 0.000))
 		(scale (xyz 1 1 1))
 		(rotate (xyz 0 0 0))

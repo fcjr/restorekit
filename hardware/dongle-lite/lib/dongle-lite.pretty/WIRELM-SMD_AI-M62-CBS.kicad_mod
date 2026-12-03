@@ -72,7 +72,7 @@
 	(fp_line (start 6.00 6.00) (end -6.00 6.00) (layer F.CrtYd) (width 0.05))
 	(fp_poly (pts (xy -4.788916 -3.937127) (xy -2.831033 -3.937127) (xy -4.788916 -3.937127)) (stroke (width 0) (type solid)) (fill solid) (layer "F.SilkS"))
 	(fp_poly (pts (xy -7.429449 -4.191152) (xy -7.429449 -4.953152) (xy -7.048449 -4.572152) (xy -7.429449 -4.191152)) (stroke (width 0) (type solid)) (fill solid) (layer "F.SilkS"))
-	(model "dongle-lite.3dshapes/WIRELM-SMD_AI-M62-CBS.wrl"
+	(model "${KIPRJMOD}/lib/dongle-lite.3dshapes/WIRELM-SMD_AI-M62-CBS.wrl"
 		(offset (xyz 0.000 0.000 0.000))
 		(scale (xyz 1 1 1))
 		(rotate (xyz 0 0 0))
