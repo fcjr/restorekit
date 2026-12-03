@@ -97,4 +97,4 @@ block in `gen/board.py`. Things the port has to know:
 6. Firmware fits in 62 KB.
 7. Each receptacle uses one VBUS pin pair (A4/B9). The other pair is boxed in
    by the D+/D- and SBU escapes and is left open.
-8. CPL rotations for the QFNs, SOT-23s and DFNs against JLCPCB's preview.
+8. ~~CPL rotations against JLCPCB's preview.~~ Checked 2026-12-02 on the 2x6 panel.
