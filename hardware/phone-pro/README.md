@@ -96,7 +96,8 @@ Hub ports got picked so none of the three pairs cross.
 
 The phone's charge current runs J3, U9, J1 on a 0.5 mm trunk on B.Cu (outer
 layer, 1 oz) and 0.45 mm everywhere else. No F.Cu under the module except the
-stub to its boot pad.
+stub to its boot pad. The datasheet's bottom view shows nothing bare under
+there besides the 44 pads and that IO2 pad, and every via under it is tented.
 
 `gen/route.py` hand-routes the pairs, both receptacle fields and the charge
 path. Freerouting 2.6.0 does the rest (`gen/fr.sh`), then `gen/zones.py` pours
@@ -148,8 +149,6 @@ the layout allows. The plug forces JLC standard assembly, same as the Plug Pro.
    and what its CC pin does with no VDD.
 6. MT9700 reverse blocking with 5 V on OUT and nothing on IN.
 7. CH334P V5 at about 4.6 V behind the Schottky.
-8. The module's underside has no exposed copper besides its pads (stitching
-   vias under it are tented, the boot pad stub is the only trace).
 
 ## Building
 
