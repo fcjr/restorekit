@@ -128,7 +128,8 @@ stays open, the boot strap is the IO2 test pad (pin 45).
   USB, so a bad BL616 image can only be fixed over the TP24 to TP27 pads.
 - The MCU is flashed over the pogo pads on the back at the factory. After
   that the BL616 can update it through its ROM USB loader over the hub, the
-  way restorekit does.
+  way restorekit does. There's also a TC2030 Tag-Connect for it on the front
+  (J4, same pinout as the other dongles) for a WCH-LinkE on the bench.
 
 ## BOM
 

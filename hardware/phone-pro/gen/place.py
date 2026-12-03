@@ -38,6 +38,8 @@ P.update({
  "R14": (123.9, 129.6, 90), "R15": (123.9, 131.4, 90),
  "R4": (123.9, 133.2, 90), "R5": (123.9, 135.0, 90),
  "R31": (117.2, 129.0, 90),
+ # Tag-Connect between the hub and J2; its holes sit inside the back mark
+ "J4": (111.45, 135.4, 90),
  # ---- target (Mac) side, bottom left ----
  "D11": (107.6, 135.2, 0),
  "U2": (103.2, 139.6, 0),

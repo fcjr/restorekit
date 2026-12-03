@@ -185,6 +185,10 @@ for i,rail in enumerate(["+5V","+3V3","GND","HUB_3V3","TGT_VBUS","PHONE_VBUS","C
 # SDI (WCH-LinkE: SWDIO, SWCLK), and the BL616's UART loader (BOOT high, pulse
 # EN). There is no computer on this board's USB, so a blank BL616 can only be
 # loaded here. The rest are probe pads for PD sniffing and power checks.
+# TC2030 Tag-Connect for the MCU, same pinout as the other dongles
+# (1 VTREF, 2 SWDIO, 4 SWCLK, 5 GND; 3 and 6 are open, this MCU has no reset pin).
+comps.append({"ref":"J4","sym":"TC2030","at":(900,480,0),"in_bom":False,"value":"TC2030-IDC-NL",
+              "nets":{"1":"+3V3","2":"SWDIO","3":None,"4":"SWCLK","5":"GND","6":None}})
 for i,(ref,net) in enumerate([("TP3","+5V"),("TP7","+3V3"),("TP8","GND"),("TP9","SWCLK"),("TP10","SWDIO"),
                               ("TP24","BL_TXD"),("TP25","BL_RXD"),("TP26","BL_BOOT"),("TP27","BL_EN"),
                               ("TP4","TGT_VBUS"),("TP5","PHONE_VBUS"),("TP6","CHG_VBUS"),

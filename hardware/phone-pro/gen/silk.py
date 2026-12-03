@@ -5,8 +5,8 @@ clears the board's own silk first.
 Front: the footprints' own silk is stripped (the board is too dense for
 designators) and replaced with pin-1 dots, cathode bars and the few labels a
 person needs. Back: the flashing jig's pogo pads, and the artwork. A flatline
-leaves the phone plug, beats its way down past the pads and runs through the
-restorekit mark into the Mac's port.
+leaves the phone plug, beats its way down past the pads, slips between the
+Tag-Connect's holes into the restorekit mark and ends on the third one.
 """
 import os, sys, math
 os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
@@ -17,6 +17,7 @@ board = pcbnew.LoadBoard(PCB)
 F, B = pcbnew.F_SilkS, pcbnew.B_SilkS
 MM = pcbnew.FromMM
 V = pcbnew.VECTOR2I_MM
+MM2 = pcbnew.ToMM
 X0, Y0, X1, Y1 = 100.0, 106.0, 125.0, 153.0
 
 pad = {}
@@ -24,6 +25,7 @@ for fp in board.GetFootprints():
     for p in fp.Pads():
         pad[(fp.GetReference(), p.GetNumber())] = (p.GetPosition().x / 1e6, p.GetPosition().y / 1e6)
 fps = {fp.GetReference(): fp for fp in board.GetFootprints()}
+holes = sorted((MM2(p.GetPosition().x), MM2(p.GetPosition().y)) for p in fps['J4'].Pads() if not p.GetNumber())
 
 # where a mark can go: clear of copper that's left bare, of the board edge and
 # (so it's still visible once the board is built) of every other part's body
@@ -77,12 +79,16 @@ def dot(x, y, r, layer):
     s = pcbnew.PCB_SHAPE(board); s.SetShape(pcbnew.SHAPE_T_CIRCLE)
     s.SetStart(V(x, y)); s.SetEnd(V(x + r, y)); s.SetFilled(True); s.SetLayer(layer); s.SetWidth(0); board.Add(s)
 
+def circle(x, y, r, layer, w):
+    s = pcbnew.PCB_SHAPE(board); s.SetShape(pcbnew.SHAPE_T_CIRCLE)
+    s.SetStart(V(x, y)); s.SetEnd(V(x + r, y)); s.SetLayer(layer); s.SetWidth(MM(w)); board.Add(s)
+
 def rrect(cx, cy, w, h, r, layer, lw, gap=0):
-    """Rounded square; gap > 0 breaks the top and bottom sides at cx for a line to pass."""
+    """Rounded square; gap > 0 breaks the top side at cx for a line to pass."""
     x0, x1, y0, y1 = cx - w / 2, cx + w / 2, cy - h / 2, cy + h / 2; k = r * (1 - math.sqrt(0.5))
-    for y in (y0, y1):
-        if gap: seg((x0 + r, y), (cx - gap, y), layer, lw); seg((cx + gap, y), (x1 - r, y), layer, lw)
-        else: seg((x0 + r, y), (x1 - r, y), layer, lw)
+    if gap: seg((x0 + r, y0), (cx - gap, y0), layer, lw); seg((cx + gap, y0), (x1 - r, y0), layer, lw)
+    else: seg((x0 + r, y0), (x1 - r, y0), layer, lw)
+    seg((x0 + r, y1), (x1 - r, y1), layer, lw)
     seg((x1, y0 + r), (x1, y1 - r), layer, lw); seg((x0, y1 - r), (x0, y0 + r), layer, lw)
     arc((x1 - r, y0), (x1 - k, y0 + k), (x1, y0 + r), layer, lw); arc((x1, y1 - r), (x1 - k, y1 - k), (x1 - r, y1), layer, lw)
     arc((x0 + r, y1), (x0 + k, y1 - k), (x0, y1 - r), layer, lw); arc((x0, y0 + r), (x0 + k, y0 + k), (x0 + r, y0), layer, lw)
@@ -95,20 +101,23 @@ def beat(bx, yc, a, sx=1):
 
 # ======================================================================= back
 # (seen from the back, so +x is on the left)
-BX, MX = 114.3, 112.5                 # the line past the pogo pads, the mark between the ports
-MARK_Y, MARK = 135.3, 8.2
-line = [(BX, 111.7)] + beat(BX, 114.0, 0.9) + beat(BX, 121.6, 2.0) + [(BX, 128.2), (MX, 130.0)]
-line += beat(MX, MARK_Y, 3.3) + [(MX, 140.5)]
+# The mark sits on J4: the line drops between its two top holes, beats, and
+# ends in a ring around the bottom one.
+BX = 114.3                            # the line past the pogo pads
+MX, HY = (holes[0][0] + holes[2][0]) / 2, holes[1][1]   # J4's centre line, its bottom hole
+MARK_Y, MARK, RING = HY - 2.34, 7.8, 0.8
+line = [(BX, 111.7)] + beat(BX, 114.0, 0.9) + beat(BX, 121.6, 2.0) + [(BX, 128.2), (MX, 128.2 + BX - MX)]
+line += beat(MX, HY - RING - 2.0, 3.0)[:-2] + [(MX, HY - RING)]
 poly(line, B, 0.32)
-dot(BX, 111.7, 0.32, B); dot(MX, 140.5, 0.32, B)
+dot(BX, 111.7, 0.32, B); circle(MX, HY, RING, B, 0.32)
 rrect(MX, MARK_Y, MARK, MARK, 1.6, B, 0.38, gap=0.9)
 text('restorekit', 122.0, 124.0, B, 3.1, th=0.5, angle=90)
 text('phone pro', 119.6, 112.6, B, 1.15, th=0.2)
 text('liberate your mac', 118.0, 122.3, B, 1.0, angle=270, italic=True)
 text('restorekit.org', MX, 141.75, B, 0.85)
 text('PHONE', 112.5, 109.0, B, 1.4, th=0.26)
-text('TARGET', 104.8, 139.5, B, 1.1, th=0.22, w_ratio=0.8)
-text('MAC', 104.8, 141.3, B, 1.3, th=0.26)
+text('TARGET', 104.5, 139.5, B, 1.1, th=0.22, w_ratio=0.8)
+text('MAC', 104.5, 141.3, B, 1.3, th=0.26)
 text('optional', 120.2, 139.25, B, 0.8, w_ratio=0.75)
 text('CHARGER', 120.2, 141.3, B, 1.1, th=0.22, w_ratio=0.8)
 text('LEFTSHIFT', 101.1, 110.6, B, 0.8, angle=90, w_ratio=0.85)
@@ -145,6 +154,9 @@ def pin1_dot(ref, r=0.18):
 
 for ref in ('U1', 'U2', 'U5', 'U6', 'U7', 'U8', 'U9', 'Y1'):
     pin1_dot(ref)
+# J4 has no body, so its dot goes right beside pad 1, on the side away from pad 2
+(x1, y1), (x2, y2) = pad[('J4', '1')], pad[('J4', '2')]
+d = math.hypot(x1 - x2, y1 - y2); dot(x1 + (x1 - x2) / d * 0.85, y1 + (y1 - y2) / d * 0.85, 0.18, F)
 # ESD arrays: dot just past pin 1, in line with the pin row
 for ref in ('D10', 'D11'):
     (x1, y1), (x2, y2) = pad[(ref, '1')], pad[(ref, '2')]

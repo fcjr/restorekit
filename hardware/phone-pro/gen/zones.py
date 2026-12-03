@@ -34,6 +34,13 @@ def clear(x, y):
         if math.hypot(gx - x, gy - y) < 0.9: return False
     return True
 
+def stub_clear(px, py, x, y, layer):
+    # the stub from the pad to its via must not cross another net's track
+    for i in range(1, 11):
+        pt = pcbnew.VECTOR2I_MM(px + (x - px) * i / 10, py + (y - py) * i / 10)
+        if any(t.IsOnLayer(layer) and t.HitTest(pt, pcbnew.FromMM(0.3)) for t in tracks): return False
+    return True
+
 def via(x, y):
     v = pcbnew.PCB_VIA(board)
     v.SetPosition(pcbnew.VECTOR2I_MM(x, y))
@@ -54,7 +61,8 @@ for fp in board.GetFootprints():
                 a = k * math.pi / 8
                 x, y = px + rad * math.cos(a), py + rad * math.sin(a)
                 if not (X0 + 0.7 < x < X1 - 0.7 and Y0 + 0.7 < y < Y1 - 0.7 and off_slot(x, y)): continue
-                if clear(x, y): best = (x, y); break
+                if clear(x, y) and stub_clear(px, py, x, y, pcbnew.F_Cu if p.IsOnLayer(pcbnew.F_Cu) else pcbnew.B_Cu):
+                    best = (x, y); break
             if best: break
         if best:
             via(round(best[0], 2), round(best[1], 2)); placed += 1
