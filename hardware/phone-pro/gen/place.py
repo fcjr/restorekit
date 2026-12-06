@@ -11,7 +11,7 @@ P.update({
  # ---- phone end (top) ----
  # D10 sits right under the plug, turned so its D+/D- channels line up with
  # A6/A7 and CC jogs 0.5 mm onto its own channel
- "J1": (CX, Y0 + 1.08, 180),
+ "J1": (CX, Y0 + 0.95, 180),
  "D10": (111.75, 109.35, 180),
  "Q3": (108.2, 110.4, 0), "R32": (106.9, 112.5, 90), "R33": (109.35, 112.55, 90),
  "C24": (110.5, 111.6, 90),

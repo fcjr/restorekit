@@ -28,7 +28,7 @@ import gen
 R={"5.1k":"0402WGF5101TCE","10k":"0402WGF1002TCE","5.6k":"0402WGF5601TCE"}
 C={"100nF":"CL05B104KO5NNNC","1uF":"CL05A105KA5NQNC","4.7uF":"CL05A475KP5NRNC","220pF":"0402B221K500NT"}
 XTAL="X322512MSB4SI"; LED="KT-0603R"; BTN="TS3315A"
-RCPT="GT-USB-9011B02-01"; PLUG="TYPE-C24PGTJB"; ESD="H5VU25U"; FET="HL2302"
+RCPT="GT-USB-9011B02-01"; PLUG="GT-USB-9804A02-02"; ESD="H5VU25U"; FET="HL2302"
 PFET="AO3401A"; SCHOTTKY="B5819W_C8598"; WIFI="AI-M62-CBS"
 comps=[]
 def add(ref,sym,at,nets,value=None): comps.append({"ref":ref,"sym":sym,"at":at,"nets":nets,"value":value})
@@ -100,7 +100,7 @@ r("R31","10k",(480,230,0),"BL_BOOT","GND")
 # A plug: the phone's receptacle does the cable flip, so one CC and one D+/D-.
 # Plug contacts are named after the receptacle pins they mate with.
 add("J1",PLUG,(360,350,0),{
- "A1":"GND","A12":"GND","B1":"GND","B12":"GND","25":"GND","26":"GND",
+ "A1":"GND","A12":"GND","B1":"GND","B12":"GND","25":"GND","26":"GND","27":"GND","28":"GND",
  "A9":"PHONE_VBUS","B4":"PHONE_VBUS","A4":None,"B9":None,
  # B5 is VCONN on a plug and stays open
  "A5":"PHONE_CC","B5":None,

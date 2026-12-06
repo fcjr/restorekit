@@ -93,7 +93,9 @@ def edge(shape, *pts):
         s.SetStart(pcbnew.VECTOR2I_MM(*pts[0])); s.SetEnd(pcbnew.VECTOR2I_MM(*pts[1]))
     s.SetLayer(pcbnew.Edge_Cuts); s.SetWidth(pcbnew.FromMM(0.05)); board.Add(s)
 R = RAD; K = R * (1 - 0.7071067811865476)
-edge(pcbnew.SHAPE_T_SEGMENT, (X0+R, Y0), (X1-R, Y0)); edge(pcbnew.SHAPE_T_SEGMENT, (X1, Y0+R), (X1, Y1-R))
+_top = [(X0+R, Y0), (CX-PTW, Y0), (CX-PTW, Y0-PTH), (CX+PTW, Y0-PTH), (CX+PTW, Y0), (X1-R, Y0)]
+for a, b in zip(_top, _top[1:]): edge(pcbnew.SHAPE_T_SEGMENT, a, b)
+edge(pcbnew.SHAPE_T_SEGMENT, (X1, Y0+R), (X1, Y1-R))
 _slot = [(X1-R, Y1)]
 for xc in (XJ3, XJ2):
     _slot += [(xc+SW, Y1), (xc+SW, JS), (xc+TW, JS), (xc+TW, TY), (xc-TW, TY), (xc-TW, JS), (xc-SW, JS), (xc-SW, Y1)]

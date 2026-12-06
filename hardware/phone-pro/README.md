@@ -133,10 +133,14 @@ stays open, the boot strap is the IO2 test pad (pin 45).
 
 ## BOM
 
-About $4.50 in parts at 100 (LCSC, 2026-12-02), 22 lines. The BL616 module is
+About $4.70 in parts at 100 (LCSC, 2026-12-04), 22 lines. The BL616 module is
 half of it ($2.08). The two straddle receptacles are $0.37 each and only 505
 in stock; J3 carries no data, so a cheaper power-only receptacle would do if
-the layout allows. The plug forces JLC standard assembly, same as the Plug Pro.
+the layout allows. The plug is a G-Switch GT-USB-9804A02-02 (C49188416, $0.34,
+1049 in stock), picked over the Plug Pro's SHOU HAN because JLC will place it
+on economic assembly. Every line in the BOM is economic now. Its datasheet
+wants a 2.6 x 0.9 mm tab on the board edge between the pin rows, so the top
+edge has one.
 
 ## Check before ordering
 
