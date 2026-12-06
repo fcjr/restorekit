@@ -1,0 +1,163 @@
+diff --git a/src/usb.c b/src/usb.c
+index 8fa7460..59833e6 100644
+--- a/src/usb.c
++++ b/src/usb.c
+@@ -500,11 +500,52 @@ void usb_set_switch_running(int on)
+ 	switch_running = on;
+ }
+ 
++/* Set by an embedder that serves only some devices. The server takes the
++ * devices it admits as a standalone usbmuxd does and never opens the others. */
++static int (*eligible)(int bus, int address);
++
++void usb_set_eligibility(int (*admit)(int bus, int address))
++{
++	eligible = admit;
++}
++
++/* Bus addresses the embedder turned down, since discovery checks a device
++ * again every second. Cleared when the device leaves. */
++static int refused[32];
++static unsigned int refused_next;
++#define REFUSED_SLOTS (sizeof(refused) / sizeof(refused[0]))
++
++static int admitted(int bus, int address)
++{
++	int key = (bus << 8) | address;
++	unsigned int i;
++	for (i = 0; i < REFUSED_SLOTS; i++) {
++		if (refused[i] == key)
++			return 0;
++	}
++	if (eligible(bus, address))
++		return 1;
++	refused[refused_next++ % REFUSED_SLOTS] = key;
++	usbmuxd_log(LL_INFO, "Device %d-%d isn't one this server serves; leaving it alone", bus, address);
++	return 0;
++}
++
++static void forget_refused(int bus, int address)
++{
++	int key = (bus << 8) | address;
++	unsigned int i;
++	for (i = 0; i < REFUSED_SLOTS; i++) {
++		if (refused[i] == key)
++			refused[i] = 0;
++	}
++}
++
+ /* Whether this device's configuration may be switched to reach its mux: a
+- * running iPhone or iPad, while a caller has asked for that. Not a Mac. */
++ * running iPhone or iPad the embedder admitted, or any while a caller has
++ * asked for that. Not a Mac. */
+ static int may_switch(const struct libusb_device_descriptor *devdesc)
+ {
+-	return switch_running &&
++	return (eligible || switch_running) &&
+ 	       devdesc->idProduct >= PID_RANGE_LOW && devdesc->idProduct <= PID_RANGE_MAX;
+ }
+ 
+@@ -521,29 +562,41 @@ static int has_mux_interface(const struct libusb_config_descriptor *config)
+ 	return 0;
+ }
+ 
+-/* Give an unconfigured device the configuration that carries its mux
+- * interface. The distro udev rule unconfigures these so a usbmuxd can choose,
+- * and with no configuration there are no drivers to disturb. */
+-static void configure_mux(struct libusb_device *dev, struct libusb_device_handle *handle, int bus, int address)
++/* The highest configuration that carries the device's mux interface, as
++ * upstream chooses, or 0. In a device's network mode it also carries the
++ * network functions. */
++static int mux_configuration(struct libusb_device *dev)
+ {
+ 	struct libusb_device_descriptor devdesc;
+-	int j, res;
++	int j;
+ 	if (libusb_get_device_descriptor(dev, &devdesc) != 0)
+-		return;
+-	for (j = 0; j < devdesc.bNumConfigurations; j++) {
++		return 0;
++	for (j = devdesc.bNumConfigurations - 1; j >= 0; j--) {
+ 		struct libusb_config_descriptor *config;
+ 		if (libusb_get_config_descriptor(dev, j, &config) != 0)
+ 			continue;
+-		int value = config->bConfigurationValue;
+-		int mux = has_mux_interface(config);
++		int value = has_mux_interface(config) ? config->bConfigurationValue : 0;
+ 		libusb_free_config_descriptor(config);
+-		if (!mux)
+-			continue;
+-		usbmuxd_log(LL_NOTICE, "Configuring device %d-%d: %d", bus, address, value);
+-		if ((res = libusb_set_configuration(handle, value)) != 0)
+-			usbmuxd_log(LL_WARNING, "Could not set configuration %d for device %d-%d: %s", value, bus, address, libusb_error_name(res));
+-		return;
++		if (value)
++			return value;
+ 	}
++	return 0;
++}
++
++static int on_mux_configuration(struct libusb_device *dev, struct libusb_device_handle *handle)
++{
++	int current = 0;
++	return libusb_get_configuration(handle, &current) == 0 && current == mux_configuration(dev);
++}
++
++static void configure_mux(struct libusb_device *dev, struct libusb_device_handle *handle, int bus, int address)
++{
++	int value = mux_configuration(dev), res;
++	if (!value)
++		return;
++	usbmuxd_log(LL_NOTICE, "Configuring device %d-%d: %d", bus, address, value);
++	if ((res = libusb_set_configuration(handle, value)) != 0)
++		usbmuxd_log(LL_WARNING, "Could not set configuration %d for device %d-%d: %s", value, bus, address, libusb_error_name(res));
+ }
+ 
+ /* Move a configured device to the configuration that carries its mux
+@@ -639,10 +692,13 @@ static void device_complete_initialization(struct mode_context *context, struct
+ 	int res;
+ 	struct libusb_transfer *transfer;
+ 
++	/* A device the embedder admitted also moves up to its highest mux
++	 * configuration, as upstream does. */
+ 	res = find_active_mux(dev, usbdev);
+ 	if (res == -2)
+ 		configure_mux(dev, handle, bus, address);
+-	else if (res == -1 && may_switch(&devdesc))
++	else if (may_switch(&devdesc) &&
++		 (res == -1 || (eligible && !on_mux_configuration(dev, handle))))
+ 		switch_to_mux(dev, handle, bus, address);
+ 	if((res = find_active_mux(dev, usbdev)) != 0) {
+ 		usbdev->alive = 0;
+@@ -829,6 +885,8 @@ static int usb_device_add(libusb_device* dev)
+ 	   ((devdesc.idProduct < PID_RANGE_LOW) ||
+ 		(devdesc.idProduct > PID_RANGE_MAX)))
+ 		return -1;
++	if (eligible && !admitted(bus, address))
++		return -1;
+ 	/* Leave a configured device without an active mux alone, unless it's a
+ 	 * running device we may switch. An unconfigured one is given its mux
+ 	 * configuration once opened. */
+@@ -1099,6 +1157,7 @@ static int usb_hotplug_cb(libusb_context *ctx, libusb_device *device, libusb_hot
+ 		uint8_t bus = libusb_get_bus_number(device);
+ 		uint8_t address = libusb_get_device_address(device);
+ 		forget_no_active_mux(bus, address);
++		forget_refused(bus, address);
+ 		FOREACH(struct usb_device *usbdev, &device_list) {
+ 			if(usbdev->bus == bus && usbdev->address == address) {
+ 				usbdev->alive = 0;
+diff --git a/src/usb.h b/src/usb.h
+index dd0c8cc..479569a 100644
+--- a/src/usb.h
++++ b/src/usb.h
+@@ -69,6 +69,10 @@ int usb_discover(void);
+ /* Let the server switch a running iPhone or iPad to its mux configuration,
+  * as a standalone usbmuxd does when one is plugged in. Off by default. */
+ void usb_set_switch_running(int on);
++/* Serve only the devices `admit` accepts, by bus number and address, and
++ * switch the running iPhones and iPads among them to their mux configuration
++ * whenever they appear. NULL restores the default. */
++void usb_set_eligibility(int (*admit)(int bus, int address));
+ void usb_autodiscover(int enable);
+ int usb_process(void);
+ int usb_process_timeout(int msec);

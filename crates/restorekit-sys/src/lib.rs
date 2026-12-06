@@ -421,6 +421,7 @@ extern "C" {
     fn restorekit_usbmuxd_stop();
     fn restorekit_usbmuxd_cleanup();
     fn restorekit_usbmuxd_set_switch_running(on: c_int);
+    fn restorekit_usbmuxd_set_eligibility(admit: Option<extern "C" fn(c_int, c_int) -> c_int>);
     fn restorekit_usbmuxd_set_config_dir(path: *const c_char) -> c_int;
 }
 
@@ -430,6 +431,14 @@ extern "C" {
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub fn usbmuxd_set_switch_running(on: bool) {
     unsafe { restorekit_usbmuxd_set_switch_running(on.into()) }
+}
+
+/// Serve only the devices `admit` accepts, by bus number and address, and
+/// switch the running iPhones and iPads among them to their mux configuration
+/// whenever they appear. `None` restores the default.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub fn usbmuxd_set_eligibility(admit: Option<extern "C" fn(c_int, c_int) -> c_int>) {
+    unsafe { restorekit_usbmuxd_set_eligibility(admit) }
 }
 
 /// Keep the embedded server's pair records and SystemBUID in `path` (created

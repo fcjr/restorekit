@@ -201,6 +201,16 @@ compiles the patched copy.
   active mux is opened, its kernel drivers unbound and its mux configuration
   set, as upstream usbmuxd does. `recovery::enter` turns it on only while it
   runs.
+- `0003-serve-only-eligible-devices.patch` — an application that serves
+  usbmuxd for some of the host's devices, in place of a system usbmuxd, needs
+  the server to take those as a standalone usbmuxd does and never open the
+  rest. Add `usb_set_eligibility`, a callback asked once per device by bus
+  number and address: a device it admits is served, running iPhones and iPads
+  among them switched to their mux configuration whenever they appear, and
+  one it refuses is left alone until it leaves. A device the server
+  configures or switches gets its highest mux configuration, as upstream
+  chooses, which in its network mode also carries its network functions, and
+  an admitted device in a lower one moves up to it.
 
 ## Updating a patch
 

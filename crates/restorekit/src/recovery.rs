@@ -387,9 +387,14 @@ impl Drop for HostUsbmuxd {
     }
 }
 
-/// `USBMUXD_SOCKET_ADDRESS` unless it's an embedded usbmuxd's, or `None` for
-/// the platform's default.
+/// The usbmuxd this process [serves](crate::serve_usbmuxd),
+/// else `USBMUXD_SOCKET_ADDRESS` unless it's an embedded usbmuxd's, or `None`
+/// for the platform's default.
 fn host_socket_address() -> Option<CString> {
+    #[cfg(target_os = "linux")]
+    if let Some(served) = crate::usbmuxd::served_address() {
+        return CString::new(served).ok();
+    }
     let address = std::env::var("USBMUXD_SOCKET_ADDRESS").ok()?;
     #[cfg(target_os = "linux")]
     if crate::usbmuxd::is_embedded_address(&address) {
