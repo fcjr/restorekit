@@ -188,12 +188,15 @@ fn read(info: &nusb::DeviceInfo) -> Read {
         return apple_kis::read(info);
     }
     #[cfg(target_os = "macos")]
-    match claim::held(info.location_id()) {
-        // Held, but its holder hasn't written the identity yet.
-        Some(serial) if serial.is_empty() => return Read::Failed,
-        Some(serial) => return Read::Serial(serial),
-        None => {}
+    {
+        claim::read(info)
     }
+    #[cfg(not(target_os = "macos"))]
+    ask(info)
+}
+
+/// Send the device GET_INFO.
+fn ask(info: &nusb::DeviceInfo) -> Read {
     match get_info(info) {
         Ok(reply) => classify(&reply),
         Err(_) => Read::Failed,
@@ -242,63 +245,116 @@ fn get_info(info: &nusb::DeviceInfo) -> Result<Vec<u8>, String> {
     dic::request(id, &req, HEADER_LEN + INFO_LEN + 8)
 }
 
-/// Which Mac in DFU over Debug USB each restore on this host is working on.
+/// Which process may send requests to each Debug USB (KIS) device on this host.
 ///
-/// `deviceinterfaced` hands the same KIS device to every process that asks, and
-/// a KIS device's identity can only be read by sending it a request. One that
-/// lands between another restore's transfers fails, or breaks them. So a
-/// restore holds a lock on a file named for its Mac's IOKit `locationID` and
-/// leaves the Mac's identity in it. Another process reads the identity from
-/// the file instead of from the Mac ([`identify`]), and libirecovery in it is
-/// kept from opening the Mac ([`install`]).
+/// `deviceinterfaced` hands the same KIS device to every process that asks, but
+/// serves it one client at a time: a request that arrives while another
+/// client's is under way is refused, and libirecovery fails a restore on a
+/// refused upload. A KIS device's identity can only be read by sending it a
+/// request, so no process sends one without the lock on a file named for the
+/// device's IOKit `locationID`. A read takes the lock for one request
+/// ([`read`]). A restore keeps it until it ends and leaves its Mac's identity
+/// in the file for others to read instead ([`hold`]), and libirecovery in a
+/// process opens only the KIS device its restore holds ([`install`]).
 #[cfg(target_os = "macos")]
 pub(crate) mod claim {
     use std::fs::File;
     use std::io::{Read as _, Write as _};
     use std::os::raw::c_int;
     use std::sync::{Mutex, Once};
+    use std::time::{Duration, Instant};
 
+    use nusb::MaybeFuture;
     use restorekit_sys as sys;
 
-    use crate::{lock, Error, Result};
+    use super::Read;
+    use crate::lock::{self, Lock};
+    use crate::progress::{Event, ProgressFn};
+    use crate::{Error, Result};
 
-    /// The location of the Mac this process's restore holds, and its lock
-    /// (`None` when the lock file couldn't be had).
-    static HELD: Mutex<Option<(u32, Option<File>)>> = Mutex::new(None);
+    /// How long [`hold`] waits on a Debug USB device that another process is
+    /// reading, or that doesn't answer, before the restore fails.
+    const WAIT: Duration = Duration::from_secs(3);
+
+    /// The Mac this process's restore holds: its location, the identity read
+    /// when it was claimed, and the lock.
+    struct Held {
+        location: u32,
+        serial: String,
+        file: File,
+    }
+
+    static HELD: Mutex<Option<Held>> = Mutex::new(None);
 
     fn own() -> Option<u32> {
-        HELD.lock().unwrap().as_ref().map(|(location, _)| *location)
+        HELD.lock().unwrap().as_ref().map(|held| held.location)
     }
 
     fn name(location: u32) -> String {
         format!("kis-{location:08x}")
     }
 
-    /// The identity of the Mac at `location` when another process's restore
-    /// holds it, as that restore read it (empty until it has written it).
-    /// `None` when no other process holds that location.
-    pub(crate) fn held(location: u32) -> Option<String> {
-        if own() == Some(location) {
-            return None;
+    /// What the holder of a lock left in its file: the identity of the Mac a
+    /// restore holds, or nothing while a process reads the device.
+    fn note(mut file: File) -> String {
+        let mut note = String::new();
+        let _ = file.read_to_string(&mut note);
+        note
+    }
+
+    fn ecid_of(serial: &str) -> Option<u64> {
+        crate::device::parse_serial(serial).map(|parsed| parsed.2)
+    }
+
+    /// What [`exclusive`] did.
+    pub(crate) enum Access<T> {
+        Done(T),
+        /// Another process holds the device; what it left in the lock file.
+        Held(String),
+    }
+
+    /// Run `f`, which sends requests to the KIS device at `location`, under
+    /// the device's lock, unless another process holds it.
+    pub(crate) fn exclusive<T>(location: u32, f: impl FnOnce() -> T) -> std::io::Result<Access<T>> {
+        match lock::try_take(&name(location))? {
+            Lock::Taken(file) => {
+                // A restore that died leaves its Mac's identity behind.
+                let _ = file.set_len(0);
+                Ok(Access::Done(f()))
+            }
+            Lock::Held(file) => Ok(Access::Held(note(file))),
         }
-        let mut file = lock::held(&name(location))?;
-        let mut serial = String::new();
-        let _ = file.read_to_string(&mut serial);
-        Some(serial)
     }
 
-    /// A restore of a Mac in DFU over Debug USB has no use for any other KIS
-    /// device. Anything else keeps off the ones other restores hold.
+    /// Ask the device behind `info` for its identity under its lock. The Mac
+    /// this process's restore holds answers with the identity read when it was
+    /// claimed, since libirecovery here may be mid-transfer with it; one that
+    /// another process holds, with what that process left in the lock file.
+    pub(crate) fn read(info: &nusb::DeviceInfo) -> Read {
+        let location = info.location_id();
+        if let Some(held) = HELD.lock().unwrap().as_ref() {
+            if held.location == location {
+                return Read::Serial(held.serial.clone());
+            }
+        }
+        match exclusive(location, || super::ask(info)) {
+            Ok(Access::Done(read)) => read,
+            Ok(Access::Held(note)) if note.is_empty() => Read::Failed,
+            Ok(Access::Held(note)) => Read::Serial(note),
+            Err(_) => Read::Failed,
+        }
+    }
+
+    /// libirecovery opens only the KIS device this process's restore holds,
+    /// and with no claim, none.
     extern "C" fn excluded(location: u32) -> c_int {
-        c_int::from(match own() {
-            Some(own) => location != own,
-            None => held(location).is_some(),
-        })
+        c_int::from(own() != Some(location))
     }
 
-    /// Have libirecovery pass over, unopened, each KIS device this process is
-    /// to keep off. Call before anything that has it open devices by ECID or
-    /// watch for them: either opens every KIS device to read its ECID.
+    /// Have libirecovery pass over, unopened, every KIS device but the one this
+    /// process's restore holds. Call before anything that has it open devices
+    /// by ECID or watch for them: either sends each KIS device it opens a
+    /// request, to read its ECID.
     pub(crate) fn install() {
         static INSTALLED: Once = Once::new();
         INSTALLED.call_once(|| unsafe {
@@ -311,43 +367,86 @@ pub(crate) mod claim {
 
     impl Drop for Claim {
         fn drop(&mut self) {
-            *HELD.lock().unwrap() = None;
+            if let Some(held) = HELD.lock().unwrap().take() {
+                let _ = held.file.set_len(0);
+            }
         }
     }
 
-    /// Take the Mac with `ecid` for this process's restore, if it's in DFU
-    /// over Debug USB, until the claim drops: other processes keep off it, and
-    /// libirecovery here opens no other KIS device. `None` for a target in any
-    /// other mode. Fails when another restore holds that Mac.
-    pub(crate) fn hold(ecid: u64) -> Result<Option<Claim>> {
-        use nusb::MaybeFuture;
+    /// Take the Mac with `ecid` for this process's restore if it's in DFU over
+    /// Debug USB, until the claim drops. `None` when the Mac is on USB some
+    /// other way, or when every Debug USB device answered and none is it.
+    /// Fails when another restore holds the Mac, or when a Debug USB device
+    /// that may be it stays busy or doesn't answer.
+    pub(crate) fn hold(ecid: u64, progress: ProgressFn) -> Result<Option<Claim>> {
         install();
-        let target = nusb::list_devices()
-            .wait()
-            .map_err(Error::from)?
-            .filter(|i| {
-                i.vendor_id() == crate::device::APPLE_VID
-                    && i.product_id() == crate::device::KIS_PID
-            })
-            .find_map(|i| match super::identify(&i) {
-                super::Read::Serial(serial)
-                    if crate::device::parse_serial(&serial).is_some_and(|p| p.2 == ecid) =>
-                {
-                    Some((i.location_id(), serial))
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let (kis, other): (Vec<_>, Vec<_>) = nusb::list_devices()
+                .wait()
+                .map_err(Error::from)?
+                .filter(|i| i.vendor_id() == crate::device::APPLE_VID)
+                .partition(|i| i.product_id() == crate::device::KIS_PID);
+            if other
+                .iter()
+                .any(|i| crate::device::from_usb(i).ecid == Some(ecid))
+            {
+                return Ok(None);
+            }
+            let mut unanswered = None;
+            for info in &kis {
+                let location = info.location_id();
+                let lock = lock::try_take(&name(location)).map_err(|e| {
+                    Error::Usb(format!("Debug USB device at {location:#010x}: {e}"))
+                })?;
+                let mut file = match lock {
+                    Lock::Taken(file) => file,
+                    Lock::Held(file) => {
+                        match note(file) {
+                            note if note.is_empty() => {
+                                unanswered =
+                                    Some((location, "another process is reading it".into()))
+                            }
+                            note if ecid_of(&note) == Some(ecid) => {
+                                return Err(Error::RestoreInProgress(ecid))
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+                };
+                file.set_len(0)?;
+                match super::get_info(info).map(|reply| super::classify(&reply)) {
+                    Ok(Read::Serial(serial)) if ecid_of(&serial) == Some(ecid) => {
+                        file.write_all(serial.as_bytes())?;
+                        progress(Event::LogLine {
+                            level: sys::LL_INFO,
+                            line: format!("Claimed the Debug USB device at {location:#010x}"),
+                        });
+                        *HELD.lock().unwrap() = Some(Held {
+                            location,
+                            serial,
+                            file,
+                        });
+                        return Ok(Some(Claim(())));
+                    }
+                    Ok(Read::Failed) => {
+                        unanswered = Some((location, "its DFU info carries no identity".into()))
+                    }
+                    Ok(_) => {}
+                    Err(e) => unanswered = Some((location, e)),
                 }
-                _ => None,
-            });
-        let Some((location, serial)) = target else {
-            return Ok(None);
-        };
-        let file = lock::take(&name(location)).map_err(|_| Error::RestoreInProgress(ecid))?;
-        if let Some(mut file) = file.as_ref() {
-            file.set_len(0)
-                .and_then(|()| file.write_all(serial.as_bytes()))
-                .map_err(|e| Error::Usb(format!("lock for {ecid:#x}: {e}")))?;
+            }
+            let Some((location, why)) = unanswered else {
+                return Ok(None);
+            };
+            if Instant::now() >= deadline {
+                return Err(Error::Usb(format!(
+                    "can't tell whether the Debug USB device at {location:#010x} is the Mac with ECID {ecid:#x}: {why}"
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
-        *HELD.lock().unwrap() = Some((location, file));
-        Ok(Some(Claim(())))
     }
 
     #[cfg(test)]
@@ -355,23 +454,29 @@ pub(crate) mod claim {
         use super::*;
 
         #[test]
-        fn another_holder_leaves_the_identity_it_read() {
+        fn a_claim_keeps_libirecovery_and_readers_to_its_own_mac() {
             let location = 0xfff0_0000 | (std::process::id() & 0xffff);
-            assert_eq!(held(location), None);
-            let mut file = lock::take(&name(location)).unwrap().unwrap();
-            assert_eq!(held(location).as_deref(), Some(""));
             assert_eq!(excluded(location), 1);
-            *HELD.lock().unwrap() = Some((location + 1, None));
-            assert_eq!((excluded(location), excluded(location + 1)), (1, 0));
-            *HELD.lock().unwrap() = None;
+            let Lock::Taken(mut file) = lock::try_take(&name(location)).unwrap() else {
+                panic!("the lock is free");
+            };
             file.write_all(b"CPID:8103 ECID:000C60A812345678").unwrap();
-            assert_eq!(
-                held(location).as_deref(),
-                Some("CPID:8103 ECID:000C60A812345678")
-            );
-            drop(file);
-            assert_eq!(held(location), None);
-            assert_eq!(excluded(location), 0);
+            let Lock::Held(other) = lock::try_take(&name(location)).unwrap() else {
+                panic!("the lock is taken");
+            };
+            assert_eq!(note(other), "CPID:8103 ECID:000C60A812345678");
+            *HELD.lock().unwrap() = Some(Held {
+                location,
+                serial: "CPID:8103 ECID:000C60A812345678".into(),
+                file,
+            });
+            assert_eq!((excluded(location), excluded(location + 1)), (0, 1));
+            drop(Claim(()));
+            assert_eq!(excluded(location), 1);
+            let Lock::Taken(file) = lock::try_take(&name(location)).unwrap() else {
+                panic!("the claim let go");
+            };
+            assert_eq!(note(file), "");
             std::fs::remove_file(format!("/tmp/restorekit-{}.lock", name(location))).unwrap();
         }
     }
@@ -404,7 +509,21 @@ pub fn probe() -> String {
         let _ = writeln!(out, "\n05ac:1881 {:?}", info.id());
         #[cfg(target_os = "macos")]
         let _ = writeln!(out, "  registry entry id {:#x}", info.registry_entry_id());
-        match get_info(info) {
+        #[cfg(target_os = "macos")]
+        let reply = match claim::exclusive(info.location_id(), || get_info(info)) {
+            Ok(claim::Access::Done(reply)) => reply,
+            Ok(claim::Access::Held(note)) => {
+                let _ = writeln!(out, "  held by another process: {note:?}");
+                continue;
+            }
+            Err(e) => {
+                let _ = writeln!(out, "  lock: {e}");
+                continue;
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let reply = get_info(info);
+        match reply {
             Ok(reply) => {
                 let _ = writeln!(out, "  GET_INFO reply, {} bytes:", reply.len());
                 hexdump(&mut out, &reply);

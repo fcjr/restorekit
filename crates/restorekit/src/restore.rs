@@ -189,8 +189,8 @@ fn lowercase_first(s: &str) -> String {
 static RESTORE_LOCK: Mutex<()> = Mutex::new(());
 
 /// The device this process is restoring, by ECID, and the lock that tells
-/// other processes so (`None` when the lock file couldn't be had).
-static RESTORING: Mutex<Option<(u64, Option<std::fs::File>)>> = Mutex::new(None);
+/// other processes so.
+static RESTORING: Mutex<Option<(u64, std::fs::File)>> = Mutex::new(None);
 
 fn restoring_lock(ecid: u64) -> String {
     format!("restore-{ecid:016x}")
@@ -214,10 +214,13 @@ struct Restoring;
 
 impl Restoring {
     fn begin(ecid: u64) -> Result<Restoring> {
-        let file =
-            crate::lock::take(&restoring_lock(ecid)).map_err(|_| Error::RestoreInProgress(ecid))?;
-        *RESTORING.lock().unwrap() = Some((ecid, file));
-        Ok(Restoring)
+        match crate::lock::take(&restoring_lock(ecid))? {
+            crate::lock::Lock::Taken(file) => {
+                *RESTORING.lock().unwrap() = Some((ecid, file));
+                Ok(Restoring)
+            }
+            crate::lock::Lock::Held(_) => Err(Error::RestoreInProgress(ecid)),
+        }
     }
 }
 
@@ -455,7 +458,7 @@ fn run(
     // Keep other restores on this host off a Mac in DFU over Debug USB, and
     // this one off theirs.
     #[cfg(target_os = "macos")]
-    let _claim = crate::kis::claim::hold(ecid)?;
+    let _claim = crate::kis::claim::hold(ecid, progress)?;
 
     // On Linux and Windows, start the embedded usbmuxd server so idevicerestore
     // can reach USB devices (restore mode) without an external daemon — unless a
