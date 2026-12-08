@@ -4,7 +4,9 @@
 //! libusbmuxd) can reach USB devices for the restore-mode phase without an
 //! external usbmuxd daemon. On Linux it listens on a private Unix socket; on
 //! Windows on TCP `127.0.0.1:27015`, which is libusbmuxd's default there — so no
-//! client-side configuration is needed.
+//! client-side configuration is needed. On Linux an application can also
+//! [serve](crate::serve_usbmuxd) a chosen set of devices in place of a system
+//! usbmuxd.
 
 use std::ffi::CString;
 use std::sync::{Arc, Mutex, Weak};
@@ -287,6 +289,48 @@ pub(crate) fn system_running() -> bool {
     std::os::unix::net::UnixStream::connect("/var/run/usbmuxd").is_ok()
 }
 
+/// Which devices [`crate::serve_usbmuxd`] serves.
+#[cfg(target_os = "linux")]
+pub(crate) type Eligible = Arc<dyn Fn(&nusb::DeviceInfo) -> bool + Send + Sync>;
+
+/// The devices the embedded server serves, while one from
+/// [`crate::serve_usbmuxd`] runs. Cleared when it stops.
+#[cfg(target_os = "linux")]
+static ELIGIBLE: Mutex<Option<Eligible>> = Mutex::new(None);
+
+/// Answer the C server for [`ELIGIBLE`]. A device that has already left is
+/// not served.
+#[cfg(target_os = "linux")]
+extern "C" fn admit(bus: std::ffi::c_int, address: std::ffi::c_int) -> std::ffi::c_int {
+    use nusb::MaybeFuture;
+    let Some(eligible) = ELIGIBLE.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        return 1;
+    };
+    let device = nusb::list_devices().wait().ok().and_then(|mut devices| {
+        devices.find(|d| i32::from(d.busnum()) == bus && i32::from(d.device_address()) == address)
+    });
+    device.is_some_and(|device| eligible(&device)).into()
+}
+
+/// Serve every device again, once the server has stopped.
+#[cfg(target_os = "linux")]
+fn forget_eligibility() {
+    restorekit_sys::usbmuxd_set_eligibility(None);
+    *ELIGIBLE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// The server [`crate::serve_usbmuxd`] started in this process, in
+/// `USBMUXD_SOCKET_ADDRESS`'s form, while it runs.
+#[cfg(target_os = "linux")]
+pub(crate) fn served_address() -> Option<String> {
+    ELIGIBLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()?;
+    let server = SERVER.lock().unwrap_or_else(|e| e.into_inner()).upgrade()?;
+    Some(format!("UNIX:{}", server.socket_path.display()))
+}
+
 /// The embedded server, while any guard holds it. The C server is one per
 /// process, so a restore and `recovery::enter` share it rather than each
 /// starting their own.
@@ -335,6 +379,28 @@ impl UsbmuxdGuard {
         let server = Arc::new(Server::start(progress)?);
         *slot = Arc::downgrade(&server);
         Ok(server)
+    }
+
+    /// Start the server for the devices `eligible` admits
+    /// ([`crate::serve_usbmuxd`]). Fails while this process runs an embedded
+    /// server already: it may have opened any device.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn serve(eligible: Eligible) -> Result<Self> {
+        let mut slot = SERVER.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.strong_count() > 0 {
+            return Err(Error::UsbmuxdFailed(
+                "this process already runs an embedded usbmuxd, which may have opened any \
+                 device; serve devices before starting restores or recovery here"
+                    .into(),
+            ));
+        }
+        *ELIGIBLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(eligible);
+        restorekit_sys::usbmuxd_set_eligibility(Some(admit));
+        Self::server(&mut slot, &mut |_| {})
+            .map(|server| Self {
+                server: Some(server),
+            })
+            .inspect_err(|_| forget_eligibility())
     }
 
     /// Configure a Windows restore worker before spawning it. Hold the returned
@@ -548,6 +614,7 @@ impl Drop for Server {
 
         #[cfg(target_os = "linux")]
         {
+            forget_eligibility();
             let _ = std::fs::remove_file(&self.socket_path);
             unsafe {
                 std::env::remove_var("USBMUXD_SOCKET_ADDRESS");

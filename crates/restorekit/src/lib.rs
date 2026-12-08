@@ -108,7 +108,7 @@ pub use nusb;
 ///
 /// A no-op on macOS, where the system usbmuxd is always available, on
 /// Windows when Apple's own usbmuxd already serves the port, and on Linux
-/// when the system usbmuxd runs.
+/// when the system usbmuxd runs. One from [`serve_usbmuxd`] always serves.
 pub struct SharedUsbmuxd {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     _guard: Option<usbmuxd::UsbmuxdGuard>,
@@ -150,4 +150,32 @@ pub fn start_shared_usbmuxd(progress: progress::ProgressFn) -> Result<SharedUsbm
         let _ = progress;
         Ok(SharedUsbmuxd {})
     }
+}
+
+/// Serve usbmuxd for the devices `eligible` admits until the
+/// [`SharedUsbmuxd`] drops, as a standalone usbmuxd does: the running iPhones
+/// and iPads among them are switched to their highest mux configuration when
+/// they appear. The server never opens any other device, so a system usbmuxd
+/// can serve those, and it serves even while one runs.
+///
+/// `eligible` is asked once per device, when it appears, on the server's
+/// thread. A device it turns down is left alone until it's unplugged. Restore
+/// workers this process spawns use the server, and so do this process's
+/// [`recovery`] calls and restores. The server stops, and its filter with it,
+/// once the [`SharedUsbmuxd`] and every restore in this process using it are
+/// done; then it can serve again.
+///
+/// Fails while this process already runs an embedded usbmuxd, such as a
+/// restore's or one from [`start_shared_usbmuxd`]: it may have opened any
+/// device. This sets the process environment, so call it before starting
+/// other threads.
+#[cfg(target_os = "linux")]
+pub fn serve_usbmuxd(
+    eligible: impl Fn(&nusb::DeviceInfo) -> bool + Send + Sync + 'static,
+) -> Result<SharedUsbmuxd> {
+    let guard = usbmuxd::UsbmuxdGuard::serve(std::sync::Arc::new(eligible))?;
+    unsafe { std::env::set_var("RESTOREKIT_SHARED_USBMUXD", std::process::id().to_string()) };
+    Ok(SharedUsbmuxd {
+        _guard: Some(guard),
+    })
 }
