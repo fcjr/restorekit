@@ -207,10 +207,11 @@ compiles the patched copy.
   rest. Add `usb_set_eligibility`, a callback asked once per device by bus
   number and address: a device it admits is served, running iPhones and iPads
   among them switched to their mux configuration whenever they appear, and
-  one it refuses is left alone until it leaves. A device the server
-  configures or switches gets its highest mux configuration, as upstream
-  chooses, which in its network mode also carries its network functions, and
-  an admitted device in a lower one moves up to it.
+  one it refuses is left alone until it leaves or a new filter is set. A
+  device the server configures or switches gets its highest mux
+  configuration, as upstream chooses, which in its network mode also carries
+  its network functions, and an admitted device in a lower one moves up to
+  it.
 
 ## Updating a patch
 

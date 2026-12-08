@@ -1,8 +1,8 @@
 diff --git a/src/usb.c b/src/usb.c
-index 8fa7460..59833e6 100644
+index 8fa7460..c667db5 100644
 --- a/src/usb.c
 +++ b/src/usb.c
-@@ -500,11 +500,52 @@ void usb_set_switch_running(int on)
+@@ -500,11 +500,56 @@ void usb_set_switch_running(int on)
  	switch_running = on;
  }
  
@@ -10,16 +10,20 @@ index 8fa7460..59833e6 100644
 + * devices it admits as a standalone usbmuxd does and never opens the others. */
 +static int (*eligible)(int bus, int address);
 +
-+void usb_set_eligibility(int (*admit)(int bus, int address))
-+{
-+	eligible = admit;
-+}
-+
 +/* Bus addresses the embedder turned down, since discovery checks a device
 + * again every second. Cleared when the device leaves. */
 +static int refused[32];
 +static unsigned int refused_next;
 +#define REFUSED_SLOTS (sizeof(refused) / sizeof(refused[0]))
++
++/* Call while the server isn't running. A new filter decides afresh on the
++ * devices the last one refused. */
++void usb_set_eligibility(int (*admit)(int bus, int address))
++{
++	eligible = admit;
++	memset(refused, 0, sizeof(refused));
++	refused_next = 0;
++}
 +
 +static int admitted(int bus, int address)
 +{
@@ -57,7 +61,7 @@ index 8fa7460..59833e6 100644
  	       devdesc->idProduct >= PID_RANGE_LOW && devdesc->idProduct <= PID_RANGE_MAX;
  }
  
-@@ -521,29 +562,41 @@ static int has_mux_interface(const struct libusb_config_descriptor *config)
+@@ -521,29 +566,41 @@ static int has_mux_interface(const struct libusb_config_descriptor *config)
  	return 0;
  }
  
@@ -114,7 +118,7 @@ index 8fa7460..59833e6 100644
  }
  
  /* Move a configured device to the configuration that carries its mux
-@@ -639,10 +692,13 @@ static void device_complete_initialization(struct mode_context *context, struct
+@@ -639,10 +696,13 @@ static void device_complete_initialization(struct mode_context *context, struct
  	int res;
  	struct libusb_transfer *transfer;
  
@@ -129,7 +133,7 @@ index 8fa7460..59833e6 100644
  		switch_to_mux(dev, handle, bus, address);
  	if((res = find_active_mux(dev, usbdev)) != 0) {
  		usbdev->alive = 0;
-@@ -829,6 +885,8 @@ static int usb_device_add(libusb_device* dev)
+@@ -829,6 +889,8 @@ static int usb_device_add(libusb_device* dev)
  	   ((devdesc.idProduct < PID_RANGE_LOW) ||
  		(devdesc.idProduct > PID_RANGE_MAX)))
  		return -1;
@@ -138,7 +142,7 @@ index 8fa7460..59833e6 100644
  	/* Leave a configured device without an active mux alone, unless it's a
  	 * running device we may switch. An unconfigured one is given its mux
  	 * configuration once opened. */
-@@ -1099,6 +1157,7 @@ static int usb_hotplug_cb(libusb_context *ctx, libusb_device *device, libusb_hot
+@@ -1099,6 +1161,7 @@ static int usb_hotplug_cb(libusb_context *ctx, libusb_device *device, libusb_hot
  		uint8_t bus = libusb_get_bus_number(device);
  		uint8_t address = libusb_get_device_address(device);
  		forget_no_active_mux(bus, address);
@@ -147,16 +151,17 @@ index 8fa7460..59833e6 100644
  			if(usbdev->bus == bus && usbdev->address == address) {
  				usbdev->alive = 0;
 diff --git a/src/usb.h b/src/usb.h
-index dd0c8cc..479569a 100644
+index dd0c8cc..16c513f 100644
 --- a/src/usb.h
 +++ b/src/usb.h
-@@ -69,6 +69,10 @@ int usb_discover(void);
+@@ -69,6 +69,11 @@ int usb_discover(void);
  /* Let the server switch a running iPhone or iPad to its mux configuration,
   * as a standalone usbmuxd does when one is plugged in. Off by default. */
  void usb_set_switch_running(int on);
 +/* Serve only the devices `admit` accepts, by bus number and address, and
 + * switch the running iPhones and iPads among them to their mux configuration
-+ * whenever they appear. NULL restores the default. */
++ * whenever they appear. NULL restores the default. Call while the server
++ * isn't running. */
 +void usb_set_eligibility(int (*admit)(int bus, int address));
  void usb_autodiscover(int enable);
  int usb_process(void);

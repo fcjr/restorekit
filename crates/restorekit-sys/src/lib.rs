@@ -435,7 +435,8 @@ pub fn usbmuxd_set_switch_running(on: bool) {
 
 /// Serve only the devices `admit` accepts, by bus number and address, and
 /// switch the running iPhones and iPads among them to their mux configuration
-/// whenever they appear. `None` restores the default.
+/// whenever they appear. `None` restores the default. Call while the server
+/// isn't running.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub fn usbmuxd_set_eligibility(admit: Option<extern "C" fn(c_int, c_int) -> c_int>) {
     unsafe { restorekit_usbmuxd_set_eligibility(admit) }
