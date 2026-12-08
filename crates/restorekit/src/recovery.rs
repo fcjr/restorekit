@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::marker::PhantomData;
-use std::os::raw::{c_char, c_int};
+use std::os::raw::{c_char, c_int, c_void};
 use std::ptr;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -74,23 +74,7 @@ pub fn enter(ecid: u64, supervisor: Option<&Supervisor>) -> Result<()> {
     if code != sys::LOCKDOWN_E_SESSION_INACTIVE {
         return check(code);
     }
-    if let Some(supervisor) = supervisor.filter(|_| !device.paired()) {
-        supervisor.pair(&device)?;
-    }
-    let lockdown = match Lockdown::handshake(&device) {
-        // A pair record from before the device was erased.
-        Err(Error::Lockdown {
-            code: sys::LOCKDOWN_E_INVALID_HOST_ID,
-            ..
-        }) => {
-            match supervisor {
-                Some(supervisor) => supervisor.pair(&device)?,
-                None => Lockdown::connect(&device)?.pair()?,
-            }
-            Lockdown::handshake(&device)?
-        }
-        lockdown => lockdown?,
-    };
+    let lockdown = Lockdown::paired(&device, supervisor)?;
     check(lockdown.enter_recovery())
 }
 
@@ -417,6 +401,25 @@ pub struct RunningDevice {
 }
 
 impl RunningDevice {
+    /// Run a USB service operation in a paired lockdown session, lent to
+    /// `operation` for its duration. The device may request trust when it
+    /// does not recognize the supervisor.
+    pub fn with_paired_session<T>(
+        &self,
+        supervisor: Option<&Supervisor>,
+        operation: impl FnOnce(&PairedSession<'_>) -> T,
+    ) -> Result<T> {
+        let _host = HostUsbmuxd::select()?;
+        let udid = CString::new(self.udid.as_str())
+            .map_err(|_| Error::RunningDeviceNotFound(self.ecid))?;
+        let device = Device::open(&udid).ok_or(Error::RunningDeviceNotFound(self.ecid))?;
+        let lockdown = Lockdown::paired(&device, supervisor)?;
+        if lockdown.unique_chip_id() != Some(self.ecid) {
+            return Err(Error::RunningDeviceNotFound(self.ecid));
+        }
+        Ok(operation(&PairedSession::new(&device, &lockdown)))
+    }
+
     /// The model's name (e.g. "iPhone SE (2nd gen)"), else its product type.
     pub fn display_name(&self) -> String {
         match (&self.identity, &self.product_type) {
@@ -460,6 +463,69 @@ pub fn devices() -> Result<Vec<RunningDevice>> {
     Ok(host
         .settle(|| list().map(|found| (!found.is_empty()).then_some(found)))?
         .unwrap_or_default())
+}
+
+/// Read a USB device through an existing pairing. Returns None when the USB
+/// serial is absent or the device does not currently trust the host. This
+/// never submits a pairing request or prompts the user to trust the host.
+pub fn with_existing_session<T>(
+    serial: &str,
+    read: impl FnOnce(&PairedSession<'_>) -> T,
+) -> Option<T> {
+    #[cfg(target_os = "linux")]
+    if host_socket_address().is_none() && !crate::usbmuxd::system_running() {
+        return None;
+    }
+    let _host = HostUsbmuxd::select().ok()?;
+    let key = udid_key(serial);
+    let udid = udids()
+        .ok()?
+        .into_iter()
+        .find(|id| udid_key(&id.to_string_lossy()) == key)?;
+    let device = Device::open(&udid)?;
+    let host = device.host_id()?;
+    let lockdown = Lockdown::connect(&device).ok()?;
+    check(unsafe {
+        sys::lockdownd_start_session(
+            lockdown.client,
+            host.as_ptr(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    })
+    .ok()?;
+    Some(read(&PairedSession::new(&device, &lockdown)))
+}
+
+/// A paired lockdown session with a running device, lent to a callback by
+/// [`RunningDevice::with_paired_session`] and [`with_existing_session`]. Its
+/// handles are libimobiledevice's, for calling it directly. Use them only
+/// inside the callback and on its thread, where libusbmuxd is pointed at the
+/// session's usbmuxd, and don't free them.
+pub struct PairedSession<'a> {
+    device: sys::idevice_t,
+    lockdown: sys::lockdownd_client_t,
+    _session: PhantomData<&'a Lockdown<'a>>,
+}
+
+impl<'a> PairedSession<'a> {
+    fn new(device: &'a Device, lockdown: &'a Lockdown<'a>) -> Self {
+        PairedSession {
+            device: device.handle,
+            lockdown: lockdown.client,
+            _session: PhantomData,
+        }
+    }
+
+    /// The device's libimobiledevice `idevice_t`.
+    pub fn idevice_ptr(&self) -> *mut c_void {
+        self.device.cast()
+    }
+
+    /// The session's libimobiledevice `lockdownd_client_t`.
+    pub fn lockdown_ptr(&self) -> *mut c_void {
+        self.lockdown.cast()
+    }
 }
 
 /// Fill in missing ECIDs and chip identities of running mobile devices. A USB
@@ -604,17 +670,24 @@ impl Device {
         }
     }
 
-    /// Whether the host has a pair record for the device.
-    fn paired(&self) -> bool {
+    /// The host identifier in this device's saved pair record.
+    fn host_id(&self) -> Option<CString> {
         let mut record = ptr::null_mut();
         let mut size = 0;
-        if unsafe { sys::usbmuxd_read_pair_record(self.udid.as_ptr(), &mut record, &mut size) } != 0
-        {
-            return false;
+        let mut node = Plist(ptr::null_mut());
+        unsafe {
+            if sys::usbmuxd_read_pair_record(self.udid.as_ptr(), &mut record, &mut size) != 0 {
+                return None;
+            }
+            let status = sys::plist_from_memory(record, size, &mut node.0, ptr::null_mut());
+            sys::plist_mem_free(record.cast());
+            if status != 0 {
+                return None;
+            }
+            let field = sys::plist_dict_get_item(node.0, c"HostID".as_ptr());
+            let value = sys::plist_get_string_ptr(field, ptr::null_mut());
+            (!value.is_null()).then(|| CStr::from_ptr(value).to_owned())
         }
-        // libusbmuxd allocates the record with malloc.
-        unsafe { sys::plist_mem_free(record.cast()) };
-        true
     }
 }
 
@@ -651,6 +724,26 @@ impl<'a> Lockdown<'a> {
             client,
             _device: PhantomData,
         })
+    }
+
+    /// Use this host's existing trust or pair with the device as its supervisor.
+    fn paired(device: &'a Device, supervisor: Option<&Supervisor>) -> Result<Self> {
+        if let Some(supervisor) = supervisor.filter(|_| device.host_id().is_none()) {
+            supervisor.pair(device)?;
+        }
+        match Self::handshake(device) {
+            Err(Error::Lockdown {
+                code: sys::LOCKDOWN_E_INVALID_HOST_ID,
+                ..
+            }) => {
+                match supervisor {
+                    Some(supervisor) => supervisor.pair(device)?,
+                    None => Self::connect(device)?.pair()?,
+                }
+                Self::handshake(device)
+            }
+            session => session,
+        }
     }
 
     /// The ECID lockdownd reports, or `None` when the service on the lockdown
