@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::marker::PhantomData;
-use std::os::raw::{c_char, c_int};
+use std::os::raw::{c_char, c_int, c_void};
 use std::ptr;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -401,13 +401,13 @@ pub struct RunningDevice {
 }
 
 impl RunningDevice {
-    /// Run a USB service operation in a paired lockdown session. The two handles
-    /// are borrowed for the duration of the callback and must not be freed.
-    /// The device may request trust when it does not recognize the supervisor.
+    /// Run a USB service operation in a paired lockdown session, lent to
+    /// `operation` for its duration. The device may request trust when it
+    /// does not recognize the supervisor.
     pub fn with_paired_session<T>(
         &self,
         supervisor: Option<&Supervisor>,
-        operation: impl FnOnce(sys::idevice_t, sys::lockdownd_client_t) -> T,
+        operation: impl FnOnce(&PairedSession<'_>) -> T,
     ) -> Result<T> {
         let _host = HostUsbmuxd::select()?;
         let udid = CString::new(self.udid.as_str())
@@ -417,7 +417,7 @@ impl RunningDevice {
         if lockdown.unique_chip_id() != Some(self.ecid) {
             return Err(Error::RunningDeviceNotFound(self.ecid));
         }
-        Ok(operation(device.handle, lockdown.client))
+        Ok(operation(&PairedSession::new(&device, &lockdown)))
     }
 
     /// The model's name (e.g. "iPhone SE (2nd gen)"), else its product type.
@@ -470,7 +470,7 @@ pub fn devices() -> Result<Vec<RunningDevice>> {
 /// never submits a pairing request or prompts the user to trust the host.
 pub fn with_existing_session<T>(
     serial: &str,
-    read: impl FnOnce(sys::idevice_t, sys::lockdownd_client_t) -> T,
+    read: impl FnOnce(&PairedSession<'_>) -> T,
 ) -> Option<T> {
     #[cfg(target_os = "linux")]
     if host_socket_address().is_none() && !crate::usbmuxd::system_running() {
@@ -494,7 +494,38 @@ pub fn with_existing_session<T>(
         )
     })
     .ok()?;
-    Some(read(device.handle, lockdown.client))
+    Some(read(&PairedSession::new(&device, &lockdown)))
+}
+
+/// A paired lockdown session with a running device, lent to a callback by
+/// [`RunningDevice::with_paired_session`] and [`with_existing_session`]. Its
+/// handles are libimobiledevice's, for calling it directly. Use them only
+/// inside the callback and on its thread, where libusbmuxd is pointed at the
+/// session's usbmuxd, and don't free them.
+pub struct PairedSession<'a> {
+    device: sys::idevice_t,
+    lockdown: sys::lockdownd_client_t,
+    _session: PhantomData<&'a Lockdown<'a>>,
+}
+
+impl<'a> PairedSession<'a> {
+    fn new(device: &'a Device, lockdown: &'a Lockdown<'a>) -> Self {
+        PairedSession {
+            device: device.handle,
+            lockdown: lockdown.client,
+            _session: PhantomData,
+        }
+    }
+
+    /// The device's libimobiledevice `idevice_t`.
+    pub fn idevice_ptr(&self) -> *mut c_void {
+        self.device.cast()
+    }
+
+    /// The session's libimobiledevice `lockdownd_client_t`.
+    pub fn lockdown_ptr(&self) -> *mut c_void {
+        self.lockdown.cast()
+    }
 }
 
 /// Fill in missing ECIDs and chip identities of running mobile devices. A USB
