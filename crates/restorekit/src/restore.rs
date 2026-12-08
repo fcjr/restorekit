@@ -272,12 +272,34 @@ const RESTORE_ATTEMPTS: u32 = 5;
 /// mode" before the device reappeared.
 const RESTORE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// The ASR filesystem push dropping mid-transfer (flaky USB) is transient, but
+/// its signature gets buried: the device emits dozens of trailing errors (the
+/// per-chunk send retries, then "Unable to discover device mode") that push
+/// the real marker out of the short display tail. So [`failure_log_tail`]
+/// carries the ASR-drop line into `log_tail` from the attempt's whole captured
+/// log. These are specific to the transport push and never appear in a genuine
+/// restore-operation failure, so they won't cause those to retry.
+const TRANSPORT_MARKERS: &[&str] = &["Unable to send data to ASR", "Unable to send filesystem"];
+
+/// A failed attempt's `log_tail`: its last error lines (`tail`), led by the
+/// first ASR-drop line in its whole captured `log` when the tail no longer
+/// shows one, so the failure can be classified from the error alone.
+fn failure_log_tail(tail: String, log: &str) -> String {
+    let shows = |s: &str| TRANSPORT_MARKERS.iter().any(|m| s.contains(m));
+    if shows(&tail) {
+        return tail;
+    }
+    match log.lines().find(|line| shows(line)) {
+        Some(drop) => format!("{drop}\n...\n{tail}"),
+        None => tail,
+    }
+}
+
 impl Error {
     /// Whether another attempt can recover from this failed restore: the
     /// device connection dropped mid-transfer rather than the restore itself
-    /// failing (bad firmware, TSS rejection, ...). Ask in the process that ran
-    /// the attempt, right after it fails: an ASR drop is looked for in that
-    /// attempt's whole captured log, beyond `log_tail`.
+    /// failing (bad firmware, TSS rejection, ...). Decided from the error
+    /// alone, so it can be asked anywhere, any time after the attempt.
     pub fn is_transient_restore_failure(&self) -> bool {
         const MARKERS: &[&str] = &[
             // libimobiledevice property-list-service short write (e.g. -256).
@@ -292,22 +314,13 @@ impl Error {
             "Unable to place device into recovery mode from DFU mode",
             "Unable to send iBoot stage 1 components",
         ];
-        // The ASR filesystem push dropping mid-transfer (flaky USB) is transient, but
-        // its signature gets buried: the device emits dozens of trailing errors (the
-        // per-chunk send retries, then "Unable to discover device mode") that push
-        // the real marker out of the short display tail. So scan a much larger slice
-        // of the just-failed attempt's captured log for the ASR-drop signature.
-        // These are specific to the transport push and never appear in a genuine
-        // restore-operation failure, so they won't cause those to retry.
-        const TRANSPORT_MARKERS: &[&str] =
-            &["Unable to send data to ASR", "Unable to send filesystem"];
         let Error::RestoreFailed { log_tail, .. } = self else {
             return false;
         };
-        MARKERS.iter().any(|m| log_tail.contains(m))
-            || TRANSPORT_MARKERS
-                .iter()
-                .any(|m| sys::error_tail(500).contains(m))
+        MARKERS
+            .iter()
+            .chain(TRANSPORT_MARKERS)
+            .any(|m| log_tail.contains(m))
     }
 }
 
@@ -697,7 +710,7 @@ fn run_once(
                         let log_tail = if tail.is_empty() {
                             format!("idevicerestore_start returned {rc}")
                         } else {
-                            tail
+                            failure_log_tail(tail, &sys::error_tail(500))
                         };
                         let mut status = 0;
                         let device = (sys::idevicerestore_get_final_status(client, &mut status)
@@ -820,6 +833,37 @@ mod tests {
         assert!(!real.is_transient_restore_failure());
 
         assert!(!Error::WaitTimeout.is_transient_restore_failure());
+    }
+
+    #[test]
+    fn a_buried_asr_drop_is_carried_into_the_error() {
+        let tail = "Unable to discover device mode".to_string();
+        let log = "Sending filesystem now...\n\
+                   Unable to send data to ASR (-1)\n\
+                   ERROR: Unable to send data to ASR (-1)\n\
+                   Unable to discover device mode";
+        let log_tail = failure_log_tail(tail.clone(), log);
+        assert_eq!(
+            log_tail,
+            "Unable to send data to ASR (-1)\n...\nUnable to discover device mode"
+        );
+        let failed = |log_tail| Error::RestoreFailed {
+            status: -1,
+            log_tail,
+        };
+        assert!(failed(log_tail).is_transient_restore_failure());
+
+        // No ASR drop anywhere: the tail stays as it was, and isn't transient.
+        let plain = failure_log_tail(
+            tail.clone(),
+            "unable to get SHSH blobs\nUnable to discover device mode",
+        );
+        assert_eq!(plain, tail);
+        assert!(!failed(plain).is_transient_restore_failure());
+
+        // Already in the tail: not repeated.
+        let shown = "Unable to send filesystem".to_string();
+        assert_eq!(failure_log_tail(shown.clone(), &shown), shown);
     }
 
     #[test]
