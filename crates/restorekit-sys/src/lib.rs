@@ -326,11 +326,15 @@ pub type plist_t = *mut c_void;
 // idevice_error_t (libimobiledevice.h) and lockdownd_error_t (lockdown.h).
 pub const IDEVICE_E_SUCCESS: c_int = 0;
 pub const LOCKDOWN_E_SUCCESS: c_int = 0;
+pub const LOCKDOWN_E_SSL_ERROR: c_int = -5;
+pub const LOCKDOWN_E_RECEIVE_TIMEOUT: c_int = -7;
 pub const LOCKDOWN_E_PASSWORD_PROTECTED: c_int = -17;
 pub const LOCKDOWN_E_USER_DENIED_PAIRING: c_int = -18;
 pub const LOCKDOWN_E_PAIRING_DIALOG_RESPONSE_PENDING: c_int = -19;
 pub const LOCKDOWN_E_INVALID_HOST_ID: c_int = -21;
 pub const LOCKDOWN_E_SESSION_INACTIVE: c_int = -23;
+pub const LOCKDOWN_E_PAIRING_PROHIBITED_OVER_THIS_CONNECTION: c_int = -36;
+pub const LOCKDOWN_E_MC_PROTECTED: c_int = -38;
 pub const LOCKDOWN_E_MC_CHALLENGE_REQUIRED: c_int = -39;
 
 // libplist's `plist_type`.
