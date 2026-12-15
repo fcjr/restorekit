@@ -259,7 +259,7 @@ fn get_info(info: &nusb::DeviceInfo) -> Result<Vec<u8>, String> {
 #[cfg(target_os = "macos")]
 pub(crate) mod claim {
     use std::fs::File;
-    use std::io::{Read as _, Write as _};
+    use std::io::{Read as _, Seek as _, Write as _};
     use std::os::raw::c_int;
     use std::sync::{Mutex, Once};
     use std::time::{Duration, Instant};
@@ -277,11 +277,12 @@ pub(crate) mod claim {
     const WAIT: Duration = Duration::from_secs(3);
 
     /// The Mac this process's restore holds: its location, the identity read
-    /// when it was claimed, and the lock.
+    /// when it was claimed, the device's lock and the claim's.
     struct Held {
         location: u32,
         serial: String,
         file: File,
+        claim: File,
     }
 
     static HELD: Mutex<Option<Held>> = Mutex::new(None);
@@ -294,12 +295,30 @@ pub(crate) mod claim {
         format!("kis-{location:08x}")
     }
 
-    /// What the holder of a lock left in its file: the identity of the Mac a
-    /// restore holds, or nothing while a process reads the device.
-    fn note(mut file: File) -> String {
-        let mut note = String::new();
-        let _ = file.read_to_string(&mut note);
-        note
+    /// The lock a restore holds, besides the device's, while its note in the
+    /// device's lock file stands. A restore that dies leaves the note behind,
+    /// but not this lock.
+    fn claim_name(location: u32, ecid: u64) -> String {
+        format!("kis-{location:08x}-{ecid:016x}")
+    }
+
+    /// The identity of the Mac a restore holds at `location`, from the lock
+    /// file another process holds the device's lock with. `None` while that
+    /// process reads the device, or before it clears a note left by a restore
+    /// that died: a note counts only while a restore holds the claim it names.
+    fn note(location: u32, mut file: File) -> Option<String> {
+        let mut read = || {
+            let mut note = String::new();
+            file.rewind().ok()?;
+            file.read_to_string(&mut note).ok()?;
+            Some(note)
+        };
+        let note = read()?;
+        lock::held(&claim_name(location, ecid_of(&note)?))?;
+        // A restore writes its note before taking the claim and clears it after
+        // letting go, so while the claim is held the note doesn't change. The
+        // first read may have caught it half written.
+        (read()? == note).then_some(note)
     }
 
     fn ecid_of(serial: &str) -> Option<u64> {
@@ -309,8 +328,9 @@ pub(crate) mod claim {
     /// What [`exclusive`] did.
     pub(crate) enum Access<T> {
         Done(T),
-        /// Another process holds the device; what it left in the lock file.
-        Held(String),
+        /// Another process holds the device: the identity of the Mac its
+        /// restore holds there, if any (see [`note`]).
+        Held(Option<String>),
     }
 
     /// Run `f`, which sends requests to the KIS device at `location`, under
@@ -322,7 +342,7 @@ pub(crate) mod claim {
                 let _ = file.set_len(0);
                 Ok(Access::Done(f()))
             }
-            Lock::Held(file) => Ok(Access::Held(note(file))),
+            Lock::Held(file) => Ok(Access::Held(note(location, file))),
         }
     }
 
@@ -339,8 +359,8 @@ pub(crate) mod claim {
         }
         match exclusive(location, || super::ask(info)) {
             Ok(Access::Done(read)) => read,
-            Ok(Access::Held(note)) if note.is_empty() => Read::Failed,
-            Ok(Access::Held(note)) => Read::Serial(note),
+            Ok(Access::Held(Some(note))) => Read::Serial(note),
+            Ok(Access::Held(None)) => Read::Failed,
             Err(_) => Read::Failed,
         }
     }
@@ -367,8 +387,9 @@ pub(crate) mod claim {
 
     impl Drop for Claim {
         fn drop(&mut self) {
-            if let Some(held) = HELD.lock().unwrap().take() {
-                let _ = held.file.set_len(0);
+            if let Some(Held { file, claim, .. }) = HELD.lock().unwrap().take() {
+                drop(claim);
+                let _ = file.set_len(0);
             }
         }
     }
@@ -402,15 +423,15 @@ pub(crate) mod claim {
                 let mut file = match lock {
                     Lock::Taken(file) => file,
                     Lock::Held(file) => {
-                        match note(file) {
-                            note if note.is_empty() => {
+                        match note(location, file) {
+                            None => {
                                 unanswered =
                                     Some((location, "another process is reading it".into()))
                             }
-                            note if ecid_of(&note) == Some(ecid) => {
+                            Some(note) if ecid_of(&note) == Some(ecid) => {
                                 return Err(Error::RestoreInProgress(ecid))
                             }
-                            _ => {}
+                            Some(_) => {}
                         }
                         continue;
                     }
@@ -419,6 +440,13 @@ pub(crate) mod claim {
                 match super::get_info(info).map(|reply| super::classify(&reply)) {
                     Ok(Read::Serial(serial)) if ecid_of(&serial) == Some(ecid) => {
                         file.write_all(serial.as_bytes())?;
+                        // Free but for a reader checking it: only a restore
+                        // holding the device's lock takes it.
+                        let Lock::Taken(claim) = lock::take(&claim_name(location, ecid))? else {
+                            return Err(Error::Usb(format!(
+                                "the claim on the Debug USB device at {location:#010x} stays held"
+                            )));
+                        };
                         progress(Event::LogLine {
                             level: sys::LL_INFO,
                             line: format!("Claimed the Debug USB device at {location:#010x}"),
@@ -427,6 +455,7 @@ pub(crate) mod claim {
                             location,
                             serial,
                             file,
+                            claim,
                         });
                         return Ok(Some(Claim(())));
                     }
@@ -453,6 +482,18 @@ pub(crate) mod claim {
     mod tests {
         use super::*;
 
+        const SERIAL: &str = "CPID:8103 BDID:0C ECID:000C60A812345678";
+        const ECID: u64 = 0x000C_60A8_1234_5678;
+
+        fn path(name: &str) -> String {
+            format!("/tmp/restorekit-{name}.lock")
+        }
+
+        fn remove(location: u32) {
+            let _ = std::fs::remove_file(path(&name(location)));
+            let _ = std::fs::remove_file(path(&claim_name(location, ECID)));
+        }
+
         #[test]
         fn a_claim_keeps_libirecovery_and_readers_to_its_own_mac() {
             let location = 0xfff0_0000 | (std::process::id() & 0xffff);
@@ -460,24 +501,69 @@ pub(crate) mod claim {
             let Lock::Taken(mut file) = lock::try_take(&name(location)).unwrap() else {
                 panic!("the lock is free");
             };
-            file.write_all(b"CPID:8103 ECID:000C60A812345678").unwrap();
+            file.write_all(SERIAL.as_bytes()).unwrap();
+            let Lock::Taken(claim) = lock::take(&claim_name(location, ECID)).unwrap() else {
+                panic!("the claim is free");
+            };
             let Lock::Held(other) = lock::try_take(&name(location)).unwrap() else {
                 panic!("the lock is taken");
             };
-            assert_eq!(note(other), "CPID:8103 ECID:000C60A812345678");
+            assert_eq!(note(location, other).as_deref(), Some(SERIAL));
             *HELD.lock().unwrap() = Some(Held {
                 location,
-                serial: "CPID:8103 ECID:000C60A812345678".into(),
+                serial: SERIAL.into(),
                 file,
+                claim,
             });
             assert_eq!((excluded(location), excluded(location + 1)), (0, 1));
             drop(Claim(()));
             assert_eq!(excluded(location), 1);
-            let Lock::Taken(file) = lock::try_take(&name(location)).unwrap() else {
-                panic!("the claim let go");
+            assert!(lock::held(&claim_name(location, ECID)).is_none());
+            assert!(matches!(
+                lock::try_take(&name(location)).unwrap(),
+                Lock::Taken(_)
+            ));
+            assert_eq!(std::fs::read_to_string(path(&name(location))).unwrap(), "");
+            remove(location);
+        }
+
+        /// A restore killed while it holds a Mac leaves its note in the lock
+        /// file. The next process to take the lock clears it, but one that
+        /// finds the lock held before then mustn't take the note for a claim.
+        #[test]
+        fn a_dead_restores_note_is_no_claim() {
+            let location = 0xffe0_0000 | (std::process::id() & 0xffff);
+            std::fs::write(path(&name(location)), SERIAL).unwrap();
+            let Lock::Taken(_reader) = lock::try_take(&name(location)).unwrap() else {
+                panic!("the lock is free");
             };
-            assert_eq!(note(file), "");
-            std::fs::remove_file(format!("/tmp/restorekit-{}.lock", name(location))).unwrap();
+            let Lock::Held(other) = lock::try_take(&name(location)).unwrap() else {
+                panic!("the lock is taken");
+            };
+            assert_eq!(note(location, other), None);
+            remove(location);
+        }
+
+        /// A claim on another Mac, or at another location, doesn't vouch for
+        /// the note.
+        #[test]
+        fn a_note_needs_its_own_claim() {
+            let location = 0xffd0_0000 | (std::process::id() & 0xffff);
+            std::fs::write(path(&name(location)), SERIAL).unwrap();
+            let Lock::Taken(_holder) = lock::try_take(&name(location)).unwrap() else {
+                panic!("the lock is free");
+            };
+            let Lock::Taken(elsewhere) = lock::take(&claim_name(location + 1, ECID)).unwrap()
+            else {
+                panic!("the claim is free");
+            };
+            let Lock::Held(other) = lock::try_take(&name(location)).unwrap() else {
+                panic!("the lock is taken");
+            };
+            assert_eq!(note(location, other), None);
+            drop(elsewhere);
+            let _ = std::fs::remove_file(path(&claim_name(location + 1, ECID)));
+            remove(location);
         }
     }
 }
@@ -512,8 +598,12 @@ pub fn probe() -> String {
         #[cfg(target_os = "macos")]
         let reply = match claim::exclusive(info.location_id(), || get_info(info)) {
             Ok(claim::Access::Done(reply)) => reply,
-            Ok(claim::Access::Held(note)) => {
-                let _ = writeln!(out, "  held by another process: {note:?}");
+            Ok(claim::Access::Held(Some(note))) => {
+                let _ = writeln!(out, "  held by another process's restore: {note:?}");
+                continue;
+            }
+            Ok(claim::Access::Held(None)) => {
+                let _ = writeln!(out, "  held by another process");
                 continue;
             }
             Err(e) => {
