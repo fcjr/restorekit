@@ -1,0 +1,120 @@
+--- a/src/common.h
++++ b/src/common.h
+@@ -122,6 +122,7 @@
+ 	void* idevice_e_ctx;
+ 	mutex_t device_event_mutex;
+ 	cond_t device_event_cond;
++	unsigned int recovery_disconnects;
+ 	int ignore_device_add_events;
+ 	plist_t macos_variant;
+ 	plist_t recovery_variant;
+--- a/src/idevicerestore.c
++++ b/src/idevicerestore.c
+@@ -346,6 +346,7 @@
+ 		if (client->ecid && event->device_info->ecid == client->ecid) {
+ 			mutex_lock(&client->device_event_mutex);
+ 			client->mode = MODE_UNKNOWN;
++			client->recovery_disconnects++;
+ 			logger(LL_DEBUG, "%s: device %016" PRIx64 " (udid: %s) disconnected\n", __func__, client->ecid, (client->udid) ? client->udid : "N/A");
+ 			if (event->mode == IRECV_K_PORT_DFU_MODE) {
+ 				// We have to reset the ECID here if a port DFU device disconnects,
+--- a/src/recovery.h
++++ b/src/recovery.h
+@@ -36,6 +36,8 @@
+ 
+ struct recovery_client_t {
+ 	irecv_client_t client;
++	int mac_stage2;
++	int firmware_interrupted;
+ 	const char* ipsw;
+ 	plist_t tss;
+ };
+--- a/src/recovery.c
++++ b/src/recovery.c
+@@ -166,6 +166,7 @@
+ 	if (value) {
+ 		boot_stage = strtoul(value, NULL, 0);
+ 	}
++	client->recovery->mac_stage2 = client->macos_variant && value && !strcmp(value, "2");
+ 	if (boot_stage > 0) {
+ 		logger(LL_INFO, "iBoot boot-stage=%s\n", value);
+ 		free(value);
+@@ -421,6 +422,33 @@
+ 	return 0;
+ }
+ 
++/* A failed control request doesn't tell us whether iBoot ran the command.
++ * Require a USB removal and the same iBEC session on return. The caller
++ * can start over from DFU, never repeat the command in this session. */
++static int recovery_firmware_disconnected(struct idevicerestore_client_t* client, unsigned int before)
++{
++	if (!client->ecid || !client->nonce || !client->nonce_size) {
++		return 0;
++	}
++
++	/* The removal callback can follow the transfer error. */
++	mutex_lock(&client->device_event_mutex);
++	if (client->recovery_disconnects == before && !(client->flags & FLAG_QUIT)) {
++		cond_wait_timeout(&client->device_event_cond, &client->device_event_mutex, 500);
++	}
++	int removed = client->recovery_disconnects != before && !(client->flags & FLAG_QUIT);
++	mutex_unlock(&client->device_event_mutex);
++	if (!removed || recovery_reopen(client, &client->recovery->client, recovery_progress_callback) < 0) {
++		return 0;
++	}
++
++	char* stage = NULL;
++	irecv_getenv(client->recovery->client, "boot-stage", &stage);
++	int same = stage && !strcmp(stage, "2");
++	free(stage);
++	return same;
++}
++
+ int recovery_send_component_and_command(struct idevicerestore_client_t* client, plist_t build_identity, const char* component, const char* command)
+ {
+ 	irecv_error_t recovery_error = IRECV_E_SUCCESS;
+@@ -430,9 +458,20 @@
+ 		return -1;
+ 	}
+ 
++	int firmware = client->recovery->mac_stage2 && !strcmp(command, "firmware");
++	unsigned int before = 0;
++	if (firmware) {
++		mutex_lock(&client->device_event_mutex);
++		before = client->recovery_disconnects;
++		mutex_unlock(&client->device_event_mutex);
++	}
+ 	recovery_error = irecv_send_command(client->recovery->client, command);
+ 	if (recovery_error != IRECV_E_SUCCESS) {
+ 		logger(LL_ERROR, "Unable to execute %s\n", component);
++		if (firmware && (recovery_error == IRECV_E_NO_DEVICE || recovery_error == IRECV_E_UNKNOWN_ERROR) &&
++		    recovery_firmware_disconnected(client, before)) {
++			client->recovery->firmware_interrupted = 1;
++		}
+ 		return -1;
+ 	}
+ 
+--- a/src/idevicerestore.c
++++ b/src/idevicerestore.c
+@@ -1769,6 +1769,11 @@
+ 	}
+ }
+ 
++int idevicerestore_firmware_interrupted(struct idevicerestore_client_t* client)
++{
++	return client && client->recovery && client->recovery->firmware_interrupted;
++}
++
+ int idevicerestore_get_final_status(struct idevicerestore_client_t* client, uint64_t* status)
+ {
+ 	if (!client || !status || !client->final_status_received)
+--- a/src/idevicerestore.h
++++ b/src/idevicerestore.h
+@@ -90,6 +90,7 @@
+ void idevicerestore_set_post_restore_action(struct idevicerestore_client_t* client, const char* action);
+ 
+ int idevicerestore_start(struct idevicerestore_client_t* client);
++int idevicerestore_firmware_interrupted(struct idevicerestore_client_t* client);
+ /* Returns 0 and sets *status to the last raw unsigned Status value the restore
+  * OS sent during the current restore attempt. A finished restore reports 0
+  * and a verification error reports 0xFFFFFFFFFFFFFFFF. Returns -1 if no
