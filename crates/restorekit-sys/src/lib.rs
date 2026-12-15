@@ -432,6 +432,13 @@ extern "C" {
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 extern "C" {
+    /// Register process-lifetime observers before starting the Windows server.
+    /// A null descriptor retires the token returned before opening the device.
+    #[cfg(windows)]
+    pub fn restorekit_usbmuxd_observe_serials(
+        begin: extern "C" fn(u32) -> u64,
+        report: unsafe extern "C" fn(u64, *const u8, c_int),
+    );
     fn restorekit_usbmuxd_start(socket_path: *const c_char) -> c_int;
     fn restorekit_usbmuxd_run();
     fn restorekit_usbmuxd_stop();

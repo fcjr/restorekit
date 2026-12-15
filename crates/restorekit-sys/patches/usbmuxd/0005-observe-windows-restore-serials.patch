@@ -1,0 +1,81 @@
+diff --git a/src/usb.c b/src/usb.c
+--- a/src/usb.c
++++ b/src/usb.c
+@@ -52,7 +52,25 @@
+ // Apples usbmuxd, at least.
+ #define NUM_RX_LOOPS 3
+ 
++#ifdef _WIN32
++/* The WinUSB backend's session data is the composite device's DEVINST.
++ * Only the embedder knows which arrival that names. Keep its token on
++ * the open device, never on a reusable bus address. */
++static uint64_t (*begin_serial)(unsigned long);
++static void (*report_serial)(uint64_t, const unsigned char *, int);
++
++void restorekit_usbmuxd_observe_serials(uint64_t (*begin)(unsigned long),
++                                       void (*report)(uint64_t, const unsigned char *, int))
++{
++	begin_serial = begin;
++	report_serial = report;
++}
++#endif
++
+ struct usb_device {
++#ifdef _WIN32
++	uint64_t serial_token;
++#endif
+ 	libusb_device_handle *handle;
+ 	uint8_t bus, address;
+ 	char serial[256];
+@@ -87,6 +105,13 @@
+ 		return;
+ 	}
+ 
++#ifdef _WIN32
++	if (dev->serial_token) {
++		report_serial(dev->serial_token, NULL, 0);
++		dev->serial_token = 0;
++	}
++#endif
++
+ 	// kill the rx xfer and tx xfers and try to make sure the callbacks
+ 	// get called before we free the device
+ 	FOREACH(struct libusb_transfer *xfer, &dev->rx_xfers) {
+@@ -281,6 +306,10 @@
+ 
+ 	/* De-unicode, taken from libusb */
+ 	unsigned char *data = libusb_control_transfer_get_data(transfer);
++#ifdef _WIN32
++	if (usbdev->serial_token)
++		report_serial(usbdev->serial_token, data, transfer->actual_length);
++#endif
+ 	for (di = 0, si = 2; si < data[0] && di < sizeof(usbdev->serial)-1; si += 2) {
+ 		if ((data[si] & 0x80) || (data[si + 1])) /* non-ASCII */
+ 			usbdev->serial[di++] = '?';
+@@ -903,7 +932,16 @@
+ 	usbmuxd_log(LL_INFO, "Found new device with v/p %04x:%04x at %d-%d", devdesc.idVendor, devdesc.idProduct, bus, address);
+ 	// No blocking operation can follow: it may be run in the libusb hotplug callback and libusb will refuse any
+ 	// blocking call
++#ifdef _WIN32
++	uint64_t token = 0;
++	if (begin_serial && devdesc.idProduct == 0x12ac)
++		token = begin_serial(libusb_get_session_data(dev));
++#endif
+ 	if((res = libusb_open(dev, &handle)) != 0) {
++#ifdef _WIN32
++		if (token)
++			report_serial(token, NULL, 0);
++#endif
+ 		usbmuxd_log(LL_WARNING, "Could not open device %d-%d: %s", bus, address, libusb_error_name(res));
+ 		return -1;
+ 	}
+@@ -911,6 +949,9 @@
+ 	// Add the created handle to the device list, so we can close it in case of failure/disconnection
+ 	usbdev = malloc(sizeof(struct usb_device));
+ 	memset(usbdev, 0, sizeof(*usbdev));
++#ifdef _WIN32
++	usbdev->serial_token = token;
++#endif
+ 
+ 	usbdev->serial[0] = 0;
+ 	usbdev->bus = bus;
