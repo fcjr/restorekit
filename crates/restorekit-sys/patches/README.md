@@ -170,6 +170,12 @@ compiles the patched copy.
   one it turns down is passed over unopened. restorekit's turns down every
   Mac but the one this process is restoring, or, with no such Mac, the ones
   other processes' restores hold (`restorekit::kis::claim`).
+- `0008-retry-kis-get-info-on-macos.patch` — even on separate devices, a
+  busy `deviceinterfaced` can refuse a KIS identity read. Losing that read
+  during discovery suppresses the device-add event. The daemon returns
+  only a boolean, so retry only a failed `GET_INFO` transfer, up to four
+  times at 20 ms intervals. Stop scheduling retries once 100 ms have
+  elapsed. Never replay writes or retry invalid identity data.
 
 ## libusbmuxd
 
