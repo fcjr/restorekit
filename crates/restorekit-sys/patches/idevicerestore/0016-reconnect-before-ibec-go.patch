@@ -1,0 +1,100 @@
+--- a/src/common.h
++++ b/src/common.h
+@@ -122,6 +122,7 @@
+ 	void* idevice_e_ctx;
+ 	mutex_t device_event_mutex;
+ 	cond_t device_event_cond;
++	unsigned int recovery_disconnects;
+ 	int ignore_device_add_events;
+ 	plist_t macos_variant;
+ 	plist_t recovery_variant;
+--- a/src/dfu.c
++++ b/src/dfu.c
+@@ -482,6 +482,41 @@
+ 	return (err) ? -1 : 0;
+ }
+ 
++/* A Mac can disappear and come back in recovery during the pause before
++ * "go". Let the event callback run now, or the old handle can accept "go"
++ * as a disconnect and the queued events look like iBEC booting. */
++static int dfu_wait_for_ibec(struct idevicerestore_client_t* client)
++{
++	unsigned int disconnects = client->recovery_disconnects;
++	mutex_unlock(&client->device_event_mutex);
++	sleep(1);
++	mutex_lock(&client->device_event_mutex);
++	if (client->flags & FLAG_QUIT) {
++		return -1;
++	}
++	if (client->recovery_disconnects == disconnects && client->mode == MODE_RECOVERY) {
++		return 0;
++	}
++
++	/* iBoot keeps the upload across a USB reset. Only start it on the
++	 * same device, with the same ApNonce and still at stage 1. */
++	if (!client->ecid || !client->nonce || !client->nonce_size) {
++		return -1;
++	}
++	logger(LL_WARNING, "Device disconnected before starting iBEC, reconnecting\n");
++	mutex_unlock(&client->device_event_mutex);
++	int ret = recovery_reopen(client, &client->dfu->client, dfu_progress_callback);
++	if (ret == 0) {
++		char* stage = NULL;
++		irecv_getenv(client->dfu->client, "boot-stage", &stage);
++		logger(LL_INFO, "Reconnected before iBEC at boot stage %s\n", stage ? stage : "(unknown)");
++		ret = stage && !strcmp(stage, "1") ? 0 : -1;
++		free(stage);
++	}
++	mutex_lock(&client->device_event_mutex);
++	return client->mode == MODE_RECOVERY && !(client->flags & FLAG_QUIT) ? ret : -1;
++}
++
+ int dfu_enter_recovery(struct idevicerestore_client_t* client, plist_t build_identity)
+ {
+ 	int mode = 0;
+@@ -673,7 +708,13 @@
+ 		}
+ 
+ 		if (client->mode == MODE_RECOVERY) {
+-			sleep(1);
++			if (!client->macos_variant) {
++				sleep(1);
++			} else if (dfu_wait_for_ibec(client) < 0) {
++				mutex_unlock(&client->device_event_mutex);
++				logger(LL_ERROR, "Unable to resume before starting iBEC\n");
++				return -1;
++			}
+ 			if (irecv_send_command_breq(client->dfu->client, "go", 1) != IRECV_E_SUCCESS) {
+ 				mutex_unlock(&client->device_event_mutex);
+ 				logger(LL_ERROR, "Unable to execute iBEC\n");
+--- a/src/idevicerestore.c
++++ b/src/idevicerestore.c
+@@ -346,6 +346,7 @@
+ 		if (client->ecid && event->device_info->ecid == client->ecid) {
+ 			mutex_lock(&client->device_event_mutex);
+ 			client->mode = MODE_UNKNOWN;
++			client->recovery_disconnects++;
+ 			logger(LL_DEBUG, "%s: device %016" PRIx64 " (udid: %s) disconnected\n", __func__, client->ecid, (client->udid) ? client->udid : "N/A");
+ 			if (event->mode == IRECV_K_PORT_DFU_MODE) {
+ 				// We have to reset the ECID here if a port DFU device disconnects,
+--- a/src/recovery.c
++++ b/src/recovery.c
+@@ -250,7 +250,7 @@
+ /* Reopen a device that dropped off USB, if it's still running the same iBoot.
+  * One that rebooted has lost what it was sent, and normally has a new ApNonce
+  * or is in another mode. */
+-static int recovery_reopen(struct idevicerestore_client_t* client, irecv_client_t* recovery, irecv_event_cb_t progress_cb)
++int recovery_reopen(struct idevicerestore_client_t* client, irecv_client_t* recovery, irecv_event_cb_t progress_cb)
+ {
+ 	int mode = 0;
+ 	/* For starting a try. An open that's under way isn't cut short, and one on
+--- a/src/recovery.h
++++ b/src/recovery.h
+@@ -43,6 +43,7 @@
+ int recovery_client_new(struct idevicerestore_client_t* client);
+ void recovery_client_free(struct idevicerestore_client_t* client);
+ int recovery_enter_restore(struct idevicerestore_client_t* client, plist_t build_identity);
++int recovery_reopen(struct idevicerestore_client_t* client, irecv_client_t* recovery, irecv_event_cb_t progress_cb);
+ irecv_error_t recovery_send_buffer(struct idevicerestore_client_t* client, irecv_client_t* recovery, irecv_event_cb_t progress_cb, void* data, size_t size);
+ int recovery_send_component(struct idevicerestore_client_t* client, plist_t build_identity, const char* component);
+ int recovery_send_component_and_command(struct idevicerestore_client_t* client, plist_t build_identity, const char* component, const char* command);
