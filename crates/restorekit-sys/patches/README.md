@@ -110,6 +110,10 @@ compiles the patched copy.
   went out with a record the device had never seen. Keep the record a request
   was challenged with on the lockdownd client and send that one with the next
   `Pair`, as pymobiledevice3 does.
+- `0002-send-file-data-as-binary-on-the-restore-service.patch` — components
+  requested without a data port go through `restored_send`. Send binary
+  plists for these `FileData` chunks too, so large images avoid XML's base64
+  expansion. Keep control messages and `FileDataDone` in XML.
 
 ## libirecovery
 
