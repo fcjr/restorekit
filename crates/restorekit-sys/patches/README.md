@@ -212,6 +212,12 @@ compiles the patched copy.
   configuration, as upstream chooses, which in its network mode also carries
   its network functions, and an admitted device in a lower one moves up to
   it.
+- `0004-limit-windows-12ac-writes.patch` — on Windows, a MacBook Neo in
+  restore mode over AppleKIS reports a read overrun on the first 48 KiB
+  frame of the NORData reply and stops acknowledging data. Limit the whole
+  mux frame, including headers, to 32 KiB when usbmuxd reports `05ac:12ac`
+  at 480 Mb/s, its fallback for unknown speeds. The same Mac can expose a
+  SuperSpeed interface with the same product ID.
 
 ## Updating a patch
 
