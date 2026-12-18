@@ -1,0 +1,13 @@
+--- a/src/usb.c
++++ b/src/usb.c
+@@ -89,2 +89,5 @@
+ 
++	// A read can still complete successfully while cancellations drain.
++	dev->alive = 0;
++
+ 	// kill the rx xfer and tx xfers and try to make sure the callbacks
+@@ -209,3 +212,3 @@
+ 	usbmuxd_log(LL_SPEW, "RX callback dev %d-%d len %d status %d", dev->bus, dev->address, xfer->actual_length, xfer->status);
+-	if(xfer->status == LIBUSB_TRANSFER_COMPLETED) {
++	if(dev->alive && xfer->status == LIBUSB_TRANSFER_COMPLETED) {
+ 		device_data_input(dev, xfer->buffer, xfer->actual_length);
