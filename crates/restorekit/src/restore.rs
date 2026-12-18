@@ -300,7 +300,15 @@ impl Error {
     /// device connection dropped mid-transfer rather than the restore itself
     /// failing (bad firmware, TSS rejection, ...). Decided from the error
     /// alone, so it can be asked anywhere, any time after the attempt.
+    ///
+    /// Start a Mac from fresh DFU. After [`Error::FirmwareInterrupted`] the
+    /// same iBoot may still be running and may have executed the command.
     pub fn is_transient_restore_failure(&self) -> bool {
+        matches!(self, Error::FirmwareInterrupted { .. }) || self.retry_from_detection()
+    }
+
+    // Device detection alone cannot force a Mac back to DFU.
+    fn retry_from_detection(&self) -> bool {
         const MARKERS: &[&str] = &[
             // libimobiledevice property-list-service short write (e.g. -256).
             "Failed to send data",
@@ -317,6 +325,13 @@ impl Error {
         let Error::RestoreFailed { log_tail, .. } = self else {
             return false;
         };
+        // A previous upload can have recovered. Its diagnostics don't make
+        // a later iBoot command safe to send again.
+        if log_tail.contains("Unable to execute ")
+            && log_tail.contains("Unable to send components supposed to be loaded by iBoot")
+        {
+            return false;
+        }
         MARKERS
             .iter()
             .chain(TRANSPORT_MARKERS)
@@ -511,7 +526,7 @@ fn run(
                 progress(Event::Done);
                 return Ok(obliteration);
             }
-            Err(e) if attempt < attempts && e.is_transient_restore_failure() => {
+            Err(e) if attempt < attempts && e.retry_from_detection() => {
                 progress(Event::RestoreRetrying {
                     attempt,
                     max_attempts: attempts,
@@ -527,11 +542,12 @@ fn run(
 
 /// Why a pass failed: the failure the device reported, if any, or else
 /// idevicerestore's own error.
-fn failure(rc: i32, device: Option<DeviceStatus>, log_tail: String) -> Error {
+fn failure(rc: i32, device: Option<DeviceStatus>, interrupted: bool, log_tail: String) -> Error {
     match device {
         Some(status) if status != DeviceStatus(0) => {
             Error::DeviceReportedFailure { status, log_tail }
         }
+        None if interrupted => Error::FirmwareInterrupted { log_tail },
         _ => Error::RestoreFailed {
             status: rc,
             log_tail,
@@ -716,7 +732,8 @@ fn run_once(
                         let device = (sys::idevicerestore_get_final_status(client, &mut status)
                             == 0)
                             .then_some(DeviceStatus(status));
-                        Err(failure(rc, device, log_tail))
+                        let interrupted = sys::idevicerestore_firmware_interrupted(client) != 0;
+                        Err(failure(rc, device, interrupted, log_tail))
                     }
                 })();
 
@@ -793,16 +810,36 @@ mod tests {
     }
 
     #[test]
+    fn a_mac_firmware_interruption_requires_fresh_dfu() {
+        let tail = || {
+            "Unable to execute Ap,RestoreDCP2\n\
+             Unable to send components supposed to be loaded by iBoot\n\
+             Unable to place device into restore mode"
+                .to_owned()
+        };
+        let lost_reply = failure(-2, None, false, tail());
+        assert!(!lost_reply.is_transient_restore_failure());
+        let earlier_drop = failure(-2, None, false, format!("usb_bulk_transfer\n{}", tail()));
+        assert!(!earlier_drop.is_transient_restore_failure());
+        let interrupted = failure(-2, None, true, tail());
+        assert!(interrupted.is_transient_restore_failure());
+        assert!(!interrupted.retry_from_detection());
+        let rejected = failure(-2, Some(DeviceStatus(6)), true, tail());
+        assert!(matches!(rejected, Error::DeviceReportedFailure { .. }));
+        assert!(!rejected.is_transient_restore_failure());
+    }
+
+    #[test]
     fn a_failure_the_device_reports_is_not_retried() {
         let tail = || "Could not read data (-2). Aborting.".to_string();
-        let reported = failure(-11, Some(DeviceStatus(6)), tail());
+        let reported = failure(-11, Some(DeviceStatus(6)), false, tail());
         assert!(reported.to_string().contains("Disk Failure (6)"));
         assert!(!reported.is_transient_restore_failure());
         // The connection dropped before the device reported anything.
-        assert!(failure(-11, None, tail()).is_transient_restore_failure());
+        assert!(failure(-11, None, false, tail()).is_transient_restore_failure());
         // The device finished, then a request on the host failed.
         assert!(matches!(
-            failure(-14, Some(DeviceStatus(0)), tail()),
+            failure(-14, Some(DeviceStatus(0)), false, tail()),
             Error::RestoreFailed { status: -14, .. }
         ));
     }

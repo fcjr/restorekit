@@ -89,6 +89,12 @@ compiles the patched copy.
   fails, so reconnecting doesn't load the ones after it. Uploads in recovery
   mode no longer hold the device event lock, so the drop's events are handled
   then and not taken for iBEC or the kernel booting.
+- `0017-report-interrupted-firmware-command.patch` — if a Mac at boot stage 2
+  vanishes during a `firmware` command, libirecovery can report either
+  no device or an unknown error (a reset during the control transfer).
+  Require removal of its ECID and return in the same mode with the same
+  ApNonce and boot stage. The command may have run. End the attempt and
+  let a caller with DFU control start the Mac over.
 
 ## libimobiledevice-glue
 
