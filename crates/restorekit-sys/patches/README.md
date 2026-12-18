@@ -42,11 +42,12 @@ compiles the patched copy.
   short took about 30 seconds to boot iBEC, so every retry failed with "Device
   did not disconnect. Possibly invalid iBEC". Wait up to 60 seconds each, like
   the same step in `idevicerestore.c` already does.
-- `0010-send-file-data-in-128k-chunks.patch` — component `FileData` went out
-  in 8 KiB plist chunks, each a separate message through usbmuxd. Send
-  128 KiB, the chunk size ASR already uses for the filesystem. On Windows a
-  6.5 GB Rosetta cryptex took 250 seconds in 8 KiB chunks and about 150 in
-  128 KiB ones.
+- `0010-send-file-data-in-128k-chunks.patch` — send component `FileData`
+  in 128 KiB chunks to reduce the number of messages through usbmuxd.
+  On Windows use 127 KiB so the binary plist and its length prefix fit
+  in the 128 KiB socket send buffer. A larger message can stall on
+  loopback between the restore worker and usbmuxd. ASR sends unframed
+  filesystem chunks and keeps the full 128 KiB.
 - `0011-update-only-from-an-upgrade-install-identity.patch` — without
   `FLAG_ERASE`, idevicerestore looked for the device's Upgrade Install
   identity and, when the image had none, fell back to the model's first
