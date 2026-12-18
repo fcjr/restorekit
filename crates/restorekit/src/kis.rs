@@ -70,9 +70,9 @@ pub(crate) enum Read {
 /// arrival, so the first request can land before it's ready.
 const ARRIVAL_GRACE: Duration = Duration::from_secs(3);
 
-/// One arrival of a device on the bus. The device id alone already changes
-/// with each arrival on macOS (a registry entry id) and Linux (bus and
-/// address). Windows keeps the device instance, and so the id, for whatever
+/// macOS gives each arrival a new registry entry ID. On Linux the bus and
+/// address can be reused, so eviction depends on observing the absence.
+/// Windows keeps the device instance, and so the id, for whatever
 /// arrives at the same port, and may hand out the same bus address again, so
 /// add the time Windows recorded this arrival.
 type Arrival = (nusb::DeviceId, u64);
@@ -179,7 +179,7 @@ fn settle(read: Read, last: Option<&Read>) -> Read {
     }
 }
 
-fn read(info: &nusb::DeviceInfo) -> Read {
+pub(crate) fn read(info: &nusb::DeviceInfo) -> Read {
     #[cfg(target_os = "windows")]
     if info
         .driver()
