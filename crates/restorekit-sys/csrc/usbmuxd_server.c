@@ -52,10 +52,7 @@ int no_preflight = 1;   /* always skip preflight — no libimobiledevice dep */
 
 void preflight_worker_device_add(struct device_info *info)
 {
-    /* Without HAVE_LIBIMOBILEDEVICE the real preflight.c would just call
-       device_set_visible().  We do the same. */
-    device_set_visible(info->id);
-    client_device_add(info);
+    device_set_visible(info);
 }
 
 void preflight_device_remove_cb(void *data)
