@@ -229,6 +229,9 @@ compiles the patched copy.
   mux frame, including headers, to 32 KiB when usbmuxd reports `05ac:12ac`
   at 480 Mb/s, its fallback for unknown speeds. The same Mac can expose a
   SuperSpeed interface with the same product ID.
+- `0005-observe-windows-restore-serials.patch` — on Windows, report the
+  embedded server's raw restore serial descriptor on the same open device
+  that read it. The hub can fail to supply that string through Debug USB.
 
 ## Updating a patch
 

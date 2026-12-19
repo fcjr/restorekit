@@ -1226,6 +1226,29 @@ pub fn describe(vendor_id: u16, product_id: u16, serial: &str) -> Description {
     }
 }
 
+#[cfg(windows)]
+pub(crate) mod windows;
+
+/// Changes when the embedded Windows mux opens or closes a restore device
+/// or receives its serial. A USB inventory can recheck [`usb_serial_number`]
+/// even when the set of attached devices has not changed.
+#[cfg(windows)]
+pub fn usb_serial_version() -> u64 {
+    windows::version()
+}
+
+/// The USB serial from this enumeration. On Windows, the hub can omit a
+/// restore device's serial even though the embedded usbmuxd reads it on
+/// the device itself. That descriptor becomes available asynchronously
+/// and only for the same arrival. This never opens a USB interface.
+pub fn usb_serial_number(info: &nusb::DeviceInfo) -> Option<String> {
+    #[cfg(windows)]
+    if UsbMode::from_ids(info.vendor_id(), info.product_id()) == UsbMode::Restore {
+        return windows::serial(info);
+    }
+    info.serial_number().map(str::to_owned)
+}
+
 /// Describe one USB device from the caller's own nusb enumeration, the way
 /// [`list`] describes every Apple device on the bus. For callers that track
 /// devices by where they are attached and need the identity of a particular
@@ -1247,7 +1270,7 @@ pub fn from_usb(info: &nusb::DeviceInfo) -> Device {
             }
             crate::kis::Read::Failed => None,
         },
-        _ => info.serial_number().map(str::to_string),
+        _ => usb_serial_number(info),
     }
     .unwrap_or_default();
     let Description {

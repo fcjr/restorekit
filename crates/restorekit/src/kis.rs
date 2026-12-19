@@ -85,41 +85,9 @@ type Seen = HashMap<Arrival, (Instant, Option<Read>)>;
 /// isn't cached, rather than risk handing it to the next Mac at that port.
 fn arrival(info: &nusb::DeviceInfo) -> Option<Arrival> {
     #[cfg(target_os = "windows")]
-    return Some((info.id(), last_arrival(info)?));
+    return Some((info.id(), crate::device::windows::arrival(info)?.1));
     #[cfg(not(target_os = "windows"))]
     Some((info.id(), 0))
-}
-
-/// The FILETIME of the device's last arrival, which the PnP manager records.
-#[cfg(target_os = "windows")]
-fn last_arrival(info: &nusb::DeviceInfo) -> Option<u64> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-        CM_Get_DevNode_PropertyW, CM_Locate_DevNodeW, CM_LOCATE_DEVNODE_NORMAL, CR_SUCCESS,
-    };
-    use windows_sys::Win32::Devices::Properties::{
-        DEVPKEY_Device_LastArrivalDate, DEVPROP_TYPE_FILETIME,
-    };
-
-    let id: Vec<u16> = info.instance_id().encode_wide().chain([0]).collect();
-    unsafe {
-        let mut dev = 0;
-        if CM_Locate_DevNodeW(&mut dev, id.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS {
-            return None;
-        }
-        let mut kind = 0;
-        let mut buf = [0u8; 8];
-        let mut size = buf.len() as u32;
-        let ok = CM_Get_DevNode_PropertyW(
-            dev,
-            &DEVPKEY_Device_LastArrivalDate,
-            &mut kind,
-            buf.as_mut_ptr(),
-            &mut size,
-            0,
-        ) == CR_SUCCESS;
-        (ok && kind == DEVPROP_TYPE_FILETIME && size == 8).then(|| u64::from_le_bytes(buf))
-    }
 }
 
 fn seen() -> &'static Mutex<Seen> {

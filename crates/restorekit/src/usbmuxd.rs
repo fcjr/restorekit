@@ -558,6 +558,8 @@ impl Server {
 
         let path_c = CString::new(start_arg.as_bytes())
             .map_err(|_| Error::UsbmuxdFailed("socket path contains a NUL byte".into()))?;
+        #[cfg(windows)]
+        crate::device::windows::observe_serials();
         restorekit_sys::usbmuxd_start(&path_c).map_err(|rc| {
             Error::UsbmuxdFailed(format!("restorekit_usbmuxd_start returned {rc}"))
         })?;
