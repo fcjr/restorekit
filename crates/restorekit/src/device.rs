@@ -1236,10 +1236,28 @@ pub fn describe(vendor_id: u16, product_id: u16, serial: &str) -> Description {
 /// retries for up to a few seconds while the host finishes attaching it. Don't
 /// call it from a hotplug callback or an async task.
 pub fn from_usb(info: &nusb::DeviceInfo) -> Device {
+    from_usb_with(info, crate::kis::identify)
+}
+
+/// Like [`from_usb`], but make one KIS identity request without consulting or
+/// updating the enumeration cache. A Linux bus address can be reused between
+/// scans. Call this before relying on the identity at a particular port.
+///
+/// This blocks and requires exclusive access to the KIS interface. A failed
+/// request leaves the device unidentified. Other USB modes use the same
+/// descriptors as [`from_usb`].
+pub fn from_usb_uncached(info: &nusb::DeviceInfo) -> Device {
+    from_usb_with(info, crate::kis::read)
+}
+
+fn from_usb_with(
+    info: &nusb::DeviceInfo,
+    kis: fn(&nusb::DeviceInfo) -> crate::kis::Read,
+) -> Device {
     let (vendor, product) = (info.vendor_id(), info.product_id());
     let mut kis_in_dfu = true;
     let serial = match UsbMode::from_ids(vendor, product) {
-        UsbMode::Kis => match crate::kis::identify(info) {
+        UsbMode::Kis => match kis(info) {
             crate::kis::Read::Serial(s) => Some(s),
             crate::kis::Read::NotInDfu => {
                 kis_in_dfu = false;
