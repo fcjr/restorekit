@@ -140,7 +140,9 @@ fn download_stream(partial: &Path, fw: &Firmware, progress: ProgressFn) -> Resul
         .truncate(!resuming && downloaded == 0)
         .open(partial)?;
 
-    let mut buf = [0u8; 1 << 20];
+    // Heap-allocated: a 1 MiB array on the stack overflows the 1 MiB
+    // main-thread stack Windows gives by default (same fix as #43).
+    let mut buf = vec![0u8; 1 << 20];
     let mut got = 0u64;
     loop {
         let n = resp
