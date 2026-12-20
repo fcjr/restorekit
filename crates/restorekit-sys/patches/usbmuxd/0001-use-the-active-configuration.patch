@@ -1,6 +1,6 @@
 --- a/src/usb.c
 +++ b/src/usb.c
-@@ -465,95 +465,124 @@
+@@ -513,112 +513,124 @@
  	return 0;
  }
  
@@ -101,10 +101,16 @@
 -			usbmuxd_log(LL_NOTICE, "Could not get configuration %i descriptor for device %i-%i: %s", j, bus, address, libusb_error_name(res));
 -			continue;
 -		}
+-		// iBridge/T2 may be owned by a kernel driver (e.g. the internal T1 of
+-		// a MacBook Pro); never switch an already configured one
+-		if(devdesc.idProduct == PID_APPLE_T2_COPROCESSOR && current_config != 0 && j != current_config) {
+-			libusb_free_config_descriptor(config);
+-			continue;
+-		}
 -		for(k = 0 ; k < config->bNumInterfaces ; k++) {
 -			intf = &config->interface[k].altsetting[0];
--			if(intf->bInterfaceClass == INTERFACE_CLASS || 
--			   intf->bInterfaceSubClass == INTERFACE_SUBCLASS || 
+-			if(intf->bInterfaceClass == INTERFACE_CLASS &&
+-			   intf->bInterfaceSubClass == INTERFACE_SUBCLASS &&
 -			   intf->bInterfaceProtocol == INTERFACE_PROTOCOL) {
 -				usbmuxd_log(LL_NOTICE, "Found usbmux interface for device %i-%i: %i", bus, address, intf->bInterfaceNumber);
 -				if(intf->bNumEndpoints != 2) {
@@ -198,10 +204,21 @@
  
  	if(!found) {
 -		usbmuxd_log(LL_WARNING, "Could not find a suitable USB interface for device %i-%i", bus, address);
+-		if(current_config == 0) {
+-			// don't leave a device we cannot use unconfigured (e.g. after udev
+-			// reset it), let the kernel drivers bind to the default configuration
+-			if(libusb_get_config_descriptor(dev, 0, &config) == 0) {
+-				usbmuxd_log(LL_NOTICE, "Restoring configuration %d of device %i-%i", config->bConfigurationValue, bus, address);
+-				if((res = libusb_set_configuration(handle, config->bConfigurationValue)) != 0) {
+-					usbmuxd_log(LL_WARNING, "Could not restore configuration %d for device %d-%d: %s", config->bConfigurationValue, bus, address, libusb_error_name(res));
+-				}
+-				libusb_free_config_descriptor(config);
+-			}
+-		}
  		return -1;
  	}
  
-@@ -574,7 +603,9 @@
+@@ -639,7 +651,9 @@
  	int res;
  	struct libusb_transfer *transfer;
  
@@ -212,7 +229,7 @@
  		usbdev->alive = 0;
  		return;
  	}
-@@ -759,6 +790,13 @@
+@@ -830,6 +844,13 @@
  	   ((devdesc.idProduct < PID_RANGE_LOW) ||
  		(devdesc.idProduct > PID_RANGE_MAX)))
  		return -1;
@@ -226,7 +243,7 @@
  	libusb_device_handle *handle;
  	usbmuxd_log(LL_INFO, "Found new device with v/p %04x:%04x at %d-%d", devdesc.idVendor, devdesc.idProduct, bus, address);
  	// No blocking operation can follow: it may be run in the libusb hotplug callback and libusb will refuse any
-@@ -1020,6 +1058,7 @@
+@@ -1094,6 +1115,7 @@
  	} else if (LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT == event) {
  		uint8_t bus = libusb_get_bus_number(device);
  		uint8_t address = libusb_get_device_address(device);
@@ -234,9 +251,9 @@
  		FOREACH(struct usb_device *usbdev, &device_list) {
  			if(usbdev->bus == bus && usbdev->address == address) {
  				usbdev->alive = 0;
-@@ -1062,7 +1101,11 @@
+@@ -1136,7 +1158,11 @@
  		usbmuxd_log(LL_INFO, "Registering for libusb hotplug events");
- 		res = libusb_hotplug_register_callback(NULL, LIBUSB_HOTPLUG_EVENT_DEVICE_ARRIVED | LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT, LIBUSB_HOTPLUG_ENUMERATE, VID_APPLE, LIBUSB_HOTPLUG_MATCH_ANY, 0, usb_hotplug_cb, NULL, &usb_hotplug_cb_handle);
+ 		res = libusb_hotplug_register_callback(NULL, LIBUSB_HOTPLUG_EVENT_DEVICE_ARRIVED | LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT, LIBUSB_HOTPLUG_ENUMERATE, VID_APPLE, LIBUSB_HOTPLUG_MATCH_ANY, LIBUSB_HOTPLUG_MATCH_ANY, usb_hotplug_cb, NULL, &usb_hotplug_cb_handle);
  		if (res == LIBUSB_SUCCESS) {
 +#ifndef __linux__
  			device_polling = 0;
@@ -246,3 +263,14 @@
  		} else {
  			usbmuxd_log(LL_ERROR, "ERROR: Could not register for libusb hotplug events. %s", libusb_error_name(res));
  		}
+--- a/src/usb.h
++++ b/src/usb.h
+@@ -48,6 +48,7 @@
+ #define VID_APPLE 0x5ac
+ #define PID_RANGE_LOW 0x1290
+-#define PID_RANGE_MAX 0x12bf
++/* Match RestoreKit's mobile device range and USB access rules. */
++#define PID_RANGE_MAX 0x12af
+ #define PID_APPLE_T2_COPROCESSOR 0x8600
+ #define PID_APPLE_SILICON_RESTORE_LOW 0x1901
+ #define PID_APPLE_SILICON_RESTORE_MAX 0x1905

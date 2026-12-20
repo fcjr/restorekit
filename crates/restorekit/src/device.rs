@@ -1148,9 +1148,9 @@ fn parse_port_dfu_serial(serial: &str) -> Option<(u16, u8, u64, Option<String>, 
     Some((cpid, bdid, ecid?, None, None))
 }
 
-/// The ECID in a CPID-ECID serial. Mobile devices can omit the dash.
-fn ecid_from_usb_serial(mode: UsbMode, serial: &str) -> Option<u64> {
-    let (cpid, tail) = serial.trim_end_matches('\0').split_at_checked(8)?;
+/// Mobile devices can omit the dash in a CPID-ECID serial.
+fn parse_cpid_ecid(mode: UsbMode, serial: &str) -> Option<(u32, u64)> {
+    let (cpid, tail) = serial.split_at_checked(8)?;
     let ecid = tail
         .strip_prefix('-')
         .or_else(|| (mode == UsbMode::Mobile).then_some(tail))?;
@@ -1160,13 +1160,18 @@ fn ecid_from_usb_serial(mode: UsbMode, serial: &str) -> Option<u64> {
     {
         return None;
     }
-    u64::from_str_radix(ecid, 16).ok().filter(|&id| id != 0)
+    Some((
+        u32::from_str_radix(cpid, 16).ok()?,
+        u64::from_str_radix(ecid, 16).ok()?,
+    ))
 }
 
 /// What an Apple device's IDs and USB serial say of it, without opening it.
 #[derive(Debug, Clone, Serialize)]
 pub struct Description {
     pub mode: UsbMode,
+    /// The nonzero chip ID paired with the ECID, even when the board is unknown.
+    pub cpid: Option<u16>,
     /// The ECID its serial carries; never zero.
     pub ecid: Option<u64>,
     /// The hardware serial number: iBoot's `SRNM`, or a booted Mac's serial.
@@ -1190,11 +1195,16 @@ pub fn describe(vendor_id: u16, product_id: u16, serial: &str) -> Description {
     } else {
         parse_serial(serial)
     };
-    let ecid = parsed
+    let (cpid, ecid) = parsed
         .as_ref()
-        .map(|(_, _, ecid, _, _)| *ecid)
-        .or_else(|| apple.then(|| ecid_from_usb_serial(mode, serial)).flatten())
-        .filter(|&ecid| ecid != 0);
+        .map(|(cpid, _, ecid, ..)| (u32::from(*cpid), *ecid))
+        .or_else(|| apple.then(|| parse_cpid_ecid(mode, serial)).flatten())
+        .filter(|&(_, ecid)| ecid != 0)
+        .unzip();
+    // A zero or wider chip field still leaves a usable ECID.
+    let cpid = cpid
+        .and_then(|id| u16::try_from(id).ok())
+        .filter(|&id| id != 0);
     // The hardware serial from iBoot's SRNM (recovery), else the raw USB serial
     // for a booted Mac (which already is the Apple serial).
     let srnm = parsed
@@ -1209,10 +1219,39 @@ pub fn describe(vendor_id: u16, product_id: u16, serial: &str) -> Description {
     });
     Description {
         mode,
+        cpid,
         ecid,
         srnm,
         identity,
     }
+}
+
+#[cfg(windows)]
+pub(crate) mod windows;
+
+/// Changes when the embedded Windows mux opens or closes a restore device,
+/// receives its serial, or stops. A USB inventory can recheck
+/// [`usb_serial_number`] even when the set of attached devices has not
+/// changed. Always 0 on other platforms, where the serial comes only from
+/// the enumeration.
+pub fn usb_serial_version() -> u64 {
+    #[cfg(windows)]
+    return windows::version();
+    #[cfg(not(windows))]
+    0
+}
+
+/// The USB serial from this enumeration. On Windows, the hub can omit a
+/// restore device's serial even though the embedded usbmuxd reads it on
+/// the device itself. While that server runs, the descriptor becomes
+/// available asynchronously and only for the same arrival. This never
+/// opens a USB interface.
+pub fn usb_serial_number(info: &nusb::DeviceInfo) -> Option<String> {
+    #[cfg(windows)]
+    if UsbMode::from_ids(info.vendor_id(), info.product_id()) == UsbMode::Restore {
+        return windows::serial(info);
+    }
+    info.serial_number().map(str::to_owned)
 }
 
 /// Describe one USB device from the caller's own nusb enumeration, the way
@@ -1236,7 +1275,7 @@ pub fn from_usb(info: &nusb::DeviceInfo) -> Device {
             }
             crate::kis::Read::Failed => None,
         },
-        _ => info.serial_number().map(str::to_string),
+        _ => usb_serial_number(info),
     }
     .unwrap_or_default();
     let Description {
@@ -1244,6 +1283,7 @@ pub fn from_usb(info: &nusb::DeviceInfo) -> Device {
         ecid,
         srnm,
         identity,
+        ..
     } = describe(vendor, product, &serial);
     // Debug USB without DFU behind it isn't a restore mode.
     if !kis_in_dfu {
@@ -2013,6 +2053,7 @@ Found ncm-18 (ncm-device)
             "CPID:8103 CPRV:11 BDID:26 ECID:000C60A812345678 SRTG:[iBoot-1234]\0",
         );
         assert_eq!(dfu.mode, UsbMode::Dfu);
+        assert_eq!(dfu.cpid, Some(0x8103));
         assert_eq!(dfu.ecid, Some(0x000C60A812345678));
         let identity = dfu.identity.unwrap();
         assert_eq!((identity.cpid, identity.bdid), (0x8103, 0x26));
@@ -2042,28 +2083,39 @@ Found ncm-18 (ncm-device)
     }
 
     #[test]
-    fn ecid_from_cpid_ecid_serial() {
-        assert_eq!(
-            super::ecid_from_usb_serial(UsbMode::Booted, "00008103-000445E11462001E"),
-            Some(0x000445E11462001E),
-        );
-        let mobile = |serial| ecid_from_usb_serial(UsbMode::Mobile, serial);
-        assert_eq!(mobile("00008103000445E11462001E\0"), Some(0x445E11462001E));
-        assert_eq!(mobile("000081030000000000000000"), None);
-        assert_eq!(mobile("0000810é000445E11462001E"), None);
-        assert_eq!(
-            ecid_from_usb_serial(UsbMode::Other, "00008103000445E11462001E"),
-            None
-        );
-        // Apple hardware serials and other shapes don't match.
-        assert_eq!(
-            super::ecid_from_usb_serial(UsbMode::Booted, "C02DQ6TPQ05P"),
-            None
-        );
-        assert_eq!(
-            super::ecid_from_usb_serial(UsbMode::Booted, "00008103-XYZ"),
-            None
-        );
+    fn cpid_ecid_serial_has_no_board() {
+        for (pid, serial) in [
+            (0x1901, "00008103-000445E11462001E"),
+            (0x12ab, "00008103000445E11462001E\0"),
+        ] {
+            let d = describe(APPLE_VID, pid, serial);
+            assert_eq!(d.cpid, Some(0x8103));
+            assert_eq!(d.ecid, Some(0x000445E11462001E));
+            assert!(d.identity.is_none());
+        }
+    }
+
+    #[test]
+    fn invalid_chip_does_not_discard_a_valid_ecid() {
+        for serial in ["00000000-000445E11462001E", "00018020-000445E11462001E"] {
+            let d = describe(APPLE_VID, 0x12ab, serial);
+            assert_eq!((d.cpid, d.ecid), (None, Some(0x000445E11462001E)));
+        }
+    }
+
+    #[test]
+    fn only_valid_apple_serials_yield_chip_and_ecid() {
+        for (vid, pid, serial) in [
+            (APPLE_VID, 0x12ab, "000081030000000000000000"),
+            (APPLE_VID, 0x12ab, "0000810é000445E11462001E"),
+            (APPLE_VID, 0x1300, "00008103000445E11462001E"),
+            (APPLE_VID, 0x1901, "C02DQ6TPQ05P"),
+            (APPLE_VID, 0x1901, "00008103-XYZ"),
+            (0x303a, 0x12ab, "00008103-000445E11462001E"),
+        ] {
+            let d = describe(vid, pid, serial);
+            assert_eq!((d.cpid, d.ecid), (None, None));
+        }
     }
 
     pub(crate) fn dev(mode: UsbMode, ecid: u64) -> Device {

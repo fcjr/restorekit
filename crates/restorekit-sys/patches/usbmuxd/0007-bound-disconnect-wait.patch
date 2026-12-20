@@ -1,0 +1,75 @@
+diff --git a/src/usb.c b/src/usb.c
+index 7ccaa1c..24256f1 100644
+--- a/src/usb.c
++++ b/src/usb.c
+@@ -54,6 +54,9 @@
+ // Apples usbmuxd, at least.
+ #define NUM_RX_LOOPS 3
+ 
++// Seconds usb_disconnect waits for cancelled transfers before giving up on them
++#define DISCONNECT_TIMEOUT 5
++
+ struct usb_device {
+ 	libusb_device_handle *handle;
+ 	uint8_t bus, address;
+@@ -121,6 +124,9 @@ static void usb_disconnect(struct usb_device *dev)
+ 	} ENDFOREACH
+ 
+ 	// Busy-wait until all xfers are closed
++	struct timeval now;
++	get_tick_count(&now);
++	long give_up = now.tv_sec + DISCONNECT_TIMEOUT;
+ 	while(collection_count(&dev->rx_xfers) || collection_count(&dev->tx_xfers) || collection_count(&dev->ctrl_xfers)) {
+ 		struct timeval tv;
+ 		int res;
+@@ -131,6 +137,27 @@ static void usb_disconnect(struct usb_device *dev)
+ 			usbmuxd_log(LL_ERROR, "libusb_handle_events_timeout for usb_disconnect failed: %s", libusb_error_name(res));
+ 			break;
+ 		}
++		get_tick_count(&now);
++		if(now.tv_sec >= give_up) {
++			break;
++		}
++	}
++
++	// A transfer that never completes would otherwise stall every device.
++	// Its callback still needs the device, so leave it and its handle open.
++	if(collection_count(&dev->rx_xfers) || collection_count(&dev->tx_xfers) || collection_count(&dev->ctrl_xfers)) {
++		FOREACH(struct libusb_transfer *xfer, &dev->rx_xfers) {
++			usbmuxd_log(LL_ERROR, "usb_disconnect: RX xfer %p still pending", xfer);
++		} ENDFOREACH
++		FOREACH(struct libusb_transfer *xfer, &dev->tx_xfers) {
++			usbmuxd_log(LL_ERROR, "usb_disconnect: TX xfer %p still pending", xfer);
++		} ENDFOREACH
++		FOREACH(struct libusb_transfer *xfer, &dev->ctrl_xfers) {
++			usbmuxd_log(LL_ERROR, "usb_disconnect: control xfer %p still pending", xfer);
++		} ENDFOREACH
++		usbmuxd_log(LL_ERROR, "Leaking device %d-%d with transfers still pending", dev->bus, dev->address);
++		collection_remove(&device_list, dev);
++		return;
+ 	}
+ 
+ 	collection_free(&dev->tx_xfers);
+@@ -341,9 +368,10 @@ static void get_serial_callback(struct libusb_transfer *transfer)
+ 		usbdev->serial[di+1] = '\0';
+ 	}
+ 
+-	/* Finish setup now */
++	/* Finish setup now. Leave the cleanup to reap_dead_devices: a transfer
++	 * cancelled from inside this callback cannot complete until it returns. */
+ 	if(device_add(usbdev) < 0) {
+-		usb_disconnect(usbdev);
++		usbdev->alive = 0;
+ 		return;
+ 	}
+ 
+@@ -362,8 +390,7 @@ static void get_serial_callback(struct libusb_transfer *transfer)
+ 	if (rx_loops == NUM_RX_LOOPS) {
+ 		usbmuxd_log(LL_FATAL, "Failed to start any RX loop for device %d-%d",
+ 					usbdev->bus, usbdev->address);
+-		device_remove(usbdev);
+-		usb_disconnect(usbdev);
++		usbdev->alive = 0;
+ 		return;
+ 	} else if (rx_loops > 0) {
+ 		usbmuxd_log(LL_WARNING, "Failed to start all %d RX loops. Going on with %d loops. "

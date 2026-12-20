@@ -558,7 +558,11 @@ impl Server {
 
         let path_c = CString::new(start_arg.as_bytes())
             .map_err(|_| Error::UsbmuxdFailed("socket path contains a NUL byte".into()))?;
+        #[cfg(windows)]
+        crate::device::windows::observe_serials();
         restorekit_sys::usbmuxd_start(&path_c).map_err(|rc| {
+            #[cfg(windows)]
+            crate::device::windows::forget_serials();
             Error::UsbmuxdFailed(format!("restorekit_usbmuxd_start returned {rc}"))
         })?;
 
@@ -567,6 +571,8 @@ impl Server {
             .spawn(restorekit_sys::usbmuxd_run)
             .map_err(|e| {
                 restorekit_sys::usbmuxd_cleanup();
+                #[cfg(windows)]
+                crate::device::windows::forget_serials();
                 Error::UsbmuxdFailed(format!("failed to spawn usbmuxd thread: {e}"))
             })?;
 
@@ -611,6 +617,8 @@ impl Drop for Server {
             let _ = handle.join();
         }
         restorekit_sys::usbmuxd_cleanup();
+        #[cfg(windows)]
+        crate::device::windows::forget_serials();
 
         #[cfg(target_os = "linux")]
         {

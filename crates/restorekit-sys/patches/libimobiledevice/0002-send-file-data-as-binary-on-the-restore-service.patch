@@ -1,0 +1,14 @@
+diff --git a/src/restore.c b/src/restore.c
+--- a/src/restore.c
++++ b/src/restore.c
+@@ -163,4 +163,10 @@
+ 		return RESTORE_E_INVALID_ARG;
+
++	/* Components without a DataPort stream over this connection. Keep the
++	 * file bytes raw instead of expanding every chunk to base64 in XML. */
++	plist_t data = plist_dict_get_item(plist, "FileData");
++	if (PLIST_IS_DATA(data))
++		return restored_error(property_list_service_send_binary_plist(client->parent, plist));
++
+ 	return restored_error(property_list_service_send_xml_plist(client->parent, plist));
+ }

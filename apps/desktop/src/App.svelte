@@ -179,6 +179,13 @@
       // On its way down to recovery the device stops identifying itself; the
       // placeholder below stands in for it until it shows up in recovery.
       if (pendingRecovery && e === pendingRecovery.ecid && d.mode !== "recovery") continue;
+      // A Mac in restore mode can show up twice with one ECID (SuperSpeed and
+      // Debug USB). Keep one row, on the interface that's ready to restore.
+      if (e && seen.has(e)) {
+        const row = rows.find((r) => r.ecid === e);
+        if (row?.device && !row.device.driver_ready && d.driver_ready) row.device = d;
+        continue;
+      }
       // Serial is "" for USB devices without an iSerial, and keys must be
       // unique or the keyed each throws and the tab never renders.
       let key = e ?? d.serial;

@@ -397,14 +397,19 @@ pub fn wait(target: DongleTarget, timeout: std::time::Duration) -> Result<Dongle
 pub fn find_for_ecid(ecid: u64) -> Result<Dongle> {
     let infos: Vec<_> = nusb::list_devices().wait().map_err(Error::from)?.collect();
 
-    let mac = infos
+    // A Mac in restore mode can show up twice with one ECID, directly over
+    // SuperSpeed and through Debug USB, so try each.
+    let macs: Vec<_> = infos
         .iter()
-        .find(|&i| i.vendor_id() == APPLE_VID && device::from_usb(i).ecid == Some(ecid))
-        .ok_or(Error::EcidNotConnected(ecid))?;
+        .filter(|&i| i.vendor_id() == APPLE_VID && device::from_usb(i).ecid == Some(ecid))
+        .collect();
+    if macs.is_empty() {
+        return Err(Error::EcidNotConnected(ecid));
+    }
 
     list()?
         .into_iter()
-        .find(|d| cabled_to(d, mac, &infos))
+        .find(|d| macs.iter().any(|mac| cabled_to(d, mac, &infos)))
         .ok_or_else(|| {
             Error::Dongle(format!(
                 "the Mac with ECID {ecid:#x} is not behind a known dongle"

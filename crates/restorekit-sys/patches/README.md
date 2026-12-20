@@ -42,11 +42,12 @@ compiles the patched copy.
   short took about 30 seconds to boot iBEC, so every retry failed with "Device
   did not disconnect. Possibly invalid iBEC". Wait up to 60 seconds each, like
   the same step in `idevicerestore.c` already does.
-- `0010-send-file-data-in-128k-chunks.patch` — component `FileData` went out
-  in 8 KiB plist chunks, each a separate message through usbmuxd. Send
-  128 KiB, the chunk size ASR already uses for the filesystem. On Windows a
-  6.5 GB Rosetta cryptex took 250 seconds in 8 KiB chunks and about 150 in
-  128 KiB ones.
+- `0010-send-file-data-in-128k-chunks.patch` — send component `FileData`
+  in 128 KiB chunks to reduce the number of messages through usbmuxd.
+  On Windows use 127 KiB so the binary plist and its length prefix fit
+  in the 128 KiB socket send buffer. A larger message can stall on
+  loopback between the restore worker and usbmuxd. ASR sends unframed
+  filesystem chunks and keeps the full 128 KiB.
 - `0011-update-only-from-an-upgrade-install-identity.patch` — without
   `FLAG_ERASE`, idevicerestore looked for the device's Upgrade Install
   identity and, when the image had none, fell back to the model's first
@@ -129,6 +130,10 @@ compiles the patched copy.
   went out with a record the device had never seen. Keep the record a request
   was challenged with on the lockdownd client and send that one with the next
   `Pair`, as pymobiledevice3 does.
+- `0002-send-file-data-as-binary-on-the-restore-service.patch` — components
+  requested without a data port go through `restored_send`. Send binary
+  plists for these `FileData` chunks too, so large images avoid XML's base64
+  expansion. Keep control messages and `FileDataDone` in XML.
 
 ## libirecovery
 
@@ -187,8 +192,14 @@ compiles the patched copy.
   with "Unable to discover device mode". `irecv_set_kis_filter()` takes a
   callback asked with each KIS device's IOKit `locationID` before it is opened;
   one it turns down is passed over unopened. restorekit's turns down every
-  Mac but the one this process is restoring, or, with no such Mac, the ones
-  other processes' restores hold (`restorekit::kis::claim`).
+  Mac but the one this process's restore holds, and with no such Mac, every
+  one (`restorekit::kis::claim`).
+- `0008-retry-kis-get-info-on-macos.patch` — even on separate devices, a
+  busy `deviceinterfaced` can refuse a KIS identity read. Losing that read
+  during discovery suppresses the device-add event. The daemon returns
+  only a boolean, so retry only a failed `GET_INFO` transfer, up to four
+  times at 20 ms intervals. Stop scheduling retries once 100 ms have
+  elapsed. Never replay writes or retry invalid identity data.
 
 ## libusbmuxd
 
@@ -211,7 +222,9 @@ compiles the patched copy.
   protocol together, and leave a device without one alone, logging that once
   per device so a stall at restore mode says why. Linux can activate
   a new configuration at the same address without a hotplug event, so the
-  periodic discovery pass stays on next to hotplug there.
+  periodic discovery pass stays on next to hotplug there. Keep the mobile
+  product IDs in sync with the driver and udev rules. The embedded server
+  leaves an unconfigured device without a mux interface alone.
 - `0002-switch-running-devices-on-request.patch` — with the first patch the
   server never moves a running iPhone or iPad, which boots into a
   configuration without its mux interface, so `recovery::enter` needed the
@@ -231,6 +244,36 @@ compiles the patched copy.
   configuration, as upstream chooses, which in its network mode also carries
   its network functions, and an admitted device in a lower one moves up to
   it.
+- `0004-limit-windows-12ac-writes.patch` — on Windows, a MacBook Neo in
+  restore mode over AppleKIS reports a read overrun on the first 48 KiB
+  frame of the NORData reply and stops acknowledging data. Limit the whole
+  mux frame, including headers, to 32 KiB when usbmuxd reports `05ac:12ac`
+  at 480 Mb/s, its fallback for unknown speeds. The same Mac can expose a
+  SuperSpeed interface with the same product ID.
+- `0005-observe-windows-restore-serials.patch` — on Windows, report the
+  embedded server's raw restore serial descriptor on the same open device
+  that read it. The hub can fail to supply that string through Debug USB.
+- `0006-stop-rx-during-disconnect.patch` — mark the device dead before
+  cancelling its transfers. A read that completes during cancellation
+  must retire without submitting a new read.
+- `0007-bound-disconnect-wait.patch` — `usb_disconnect` waited without a
+  deadline for its cancelled transfers, and the serial callback called it
+  from inside a libusb callback, where a pending transfer can't complete.
+  One stuck device stalled every other one. Let the serial callback mark
+  the device dead for the main loop to reap, and give up after 5 seconds:
+  log the transfers still pending and leave the device and its handle open
+  rather than free memory their callbacks still use.
+
+- `0006-stop-rx-during-disconnect.patch` — mark the device dead before
+  cancelling its transfers. A read that completes during cancellation
+  must retire without submitting a new read.
+- `0007-bound-disconnect-wait.patch` — `usb_disconnect` waited without a
+  deadline for its cancelled transfers, and the serial callback called it
+  from inside a libusb callback, where a pending transfer can't complete.
+  One stuck device stalled every other one. Let the serial callback mark
+  the device dead for the main loop to reap, and give up after 5 seconds:
+  log the transfers still pending and leave the device and its handle open
+  rather than free memory their callbacks still use.
 
 ## Updating a patch
 
