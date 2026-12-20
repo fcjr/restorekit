@@ -107,7 +107,11 @@ struct ObliterationScan {
 
 impl ObliterationScan {
     fn observe(&mut self, line: &str) {
-        let l = line.to_ascii_lowercase();
+        // idevicerestore delivers the entire previous restore log in one callback.
+        // Only a standalone message can attest to the current wipe.
+        if line.contains(['\r', '\n']) {
+            return;
+        }
         // Primary signal, verified on a real M1 (MacBookPro17,1) erase restore:
         // the device forwards its effaceable-media-key wipe to the host as a
         // restore checkpoint, e.g.
@@ -115,13 +119,12 @@ impl ObliterationScan {
         // `result=0` is success; any non-zero code is a failed wipe. The
         // "started" line has no `result=` and is ignored. This crosses the USB
         // link; `restored_update`'s on-device syslog string does not.
-        if l.contains("format_effaceable_storage") {
-            if let Some(code) = l
-                .split("result=")
-                .nth(1)
-                .and_then(|s| s.split_whitespace().next())
+        if let Some(checkpoint) = line.strip_prefix("Checkpoint completed id: ") {
+            if let Some(code) = checkpoint
+                .split_once(" (format_effaceable_storage) result=")
+                .and_then(|(_, result)| result.parse::<i64>().ok())
             {
-                if code == "0" {
+                if code == 0 {
                     self.confirmed.get_or_insert_with(|| line.to_string());
                 } else {
                     self.failed.get_or_insert_with(|| line.to_string());
@@ -136,6 +139,7 @@ impl ObliterationScan {
             "error formatting effaceable storage",
         ];
         const OK: &[&str] = &["effaceable storage formatted successfully"];
+        let l = line.to_ascii_lowercase();
         if self.failed.is_none() && FAIL.iter().any(|m| l.contains(m)) {
             self.failed = Some(line.to_string());
         } else if self.confirmed.is_none() && OK.iter().any(|m| l.contains(m)) {
@@ -760,6 +764,39 @@ mod tests {
     fn device_operation_names_keep_their_acronyms() {
         assert_eq!(lowercase_first("Waiting for NAND"), "waiting for NAND");
         assert_eq!(lowercase_first(""), "");
+    }
+
+    #[test]
+    fn prior_restore_logs_cannot_supply_erase_evidence() {
+        let mut scan = ObliterationScan::default();
+        scan.observe(
+            "Previous Restore Log Received:\n\
+             unrelated operation: result=0\n\
+             CHECKPOINT BEGIN: RESTORED:[0x061F] format_effaceable_storage",
+        );
+        assert_eq!(scan.result(), Obliteration::Unconfirmed);
+        scan.observe("Previous Restore Log Received:\nfailed to format effaceable storage");
+        assert_eq!(scan.result(), Obliteration::Unconfirmed);
+
+        let current = "Checkpoint completed id: 0x61F (format_effaceable_storage) result=0";
+        scan.observe(current);
+        assert_eq!(
+            scan.result(),
+            Obliteration::Confirmed {
+                evidence: current.into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_wipe_needs_its_own_completed_checkpoint_result() {
+        let mut scan = ObliterationScan::default();
+        scan.observe("Checkpoint started   id: 0x61F (format_effaceable_storage) result=0");
+        scan.observe("Checkpoint completed id: 0x123 (other) result=0: format_effaceable_storage");
+        scan.observe("Checkpoint completed id: 0x61F (format_effaceable_storage) result=unknown");
+        assert_eq!(scan.result(), Obliteration::Unconfirmed);
+        scan.observe("Checkpoint completed id: 0x61F (format_effaceable_storage) result=-1");
+        assert!(matches!(scan.result(), Obliteration::Failed { .. }));
     }
 
     #[test]
