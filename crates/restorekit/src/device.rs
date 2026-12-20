@@ -1229,18 +1229,23 @@ pub fn describe(vendor_id: u16, product_id: u16, serial: &str) -> Description {
 #[cfg(windows)]
 pub(crate) mod windows;
 
-/// Changes when the embedded Windows mux opens or closes a restore device
-/// or receives its serial. A USB inventory can recheck [`usb_serial_number`]
-/// even when the set of attached devices has not changed.
-#[cfg(windows)]
+/// Changes when the embedded Windows mux opens or closes a restore device,
+/// receives its serial, or stops. A USB inventory can recheck
+/// [`usb_serial_number`] even when the set of attached devices has not
+/// changed. Always 0 on other platforms, where the serial comes only from
+/// the enumeration.
 pub fn usb_serial_version() -> u64 {
-    windows::version()
+    #[cfg(windows)]
+    return windows::version();
+    #[cfg(not(windows))]
+    0
 }
 
 /// The USB serial from this enumeration. On Windows, the hub can omit a
 /// restore device's serial even though the embedded usbmuxd reads it on
-/// the device itself. That descriptor becomes available asynchronously
-/// and only for the same arrival. This never opens a USB interface.
+/// the device itself. While that server runs, the descriptor becomes
+/// available asynchronously and only for the same arrival. This never
+/// opens a USB interface.
 pub fn usb_serial_number(info: &nusb::DeviceInfo) -> Option<String> {
     #[cfg(windows)]
     if UsbMode::from_ids(info.vendor_id(), info.product_id()) == UsbMode::Restore {
