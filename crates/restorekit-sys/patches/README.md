@@ -234,6 +234,13 @@ compiles the patched copy.
 - `0006-stop-rx-during-disconnect.patch` — mark the device dead before
   cancelling its transfers. A read that completes during cancellation
   must retire without submitting a new read.
+- `0007-bound-disconnect-wait.patch` — `usb_disconnect` waited without a
+  deadline for its cancelled transfers, and the serial callback called it
+  from inside a libusb callback, where a pending transfer can't complete.
+  One stuck device stalled every other one. Let the serial callback mark
+  the device dead for the main loop to reap, and give up after 5 seconds:
+  log the transfers still pending and leave the device and its handle open
+  rather than free memory their callbacks still use.
 
 ## Updating a patch
 
