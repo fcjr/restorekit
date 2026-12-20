@@ -90,6 +90,17 @@ compiles the patched copy.
   fails, so reconnecting doesn't load the ones after it. Uploads in recovery
   mode no longer hold the device event lock, so the drop's events are handled
   then and not taken for iBEC or the kernel booting.
+- `0016-reconnect-before-ibec-go.patch` — a Mac can drop off USB and return
+  during the one-second pause after uploading iBEC. Count removals of its
+  ECID from when the handle is opened, and release the device event lock
+  during the pause, so that the reset cannot pass for iBEC booting. If the
+  Mac disconnected (or is already gone when the upload returns), reopen the
+  same ECID in the same mode with the same ApNonce and check that iBoot is
+  still at stage 1. The upload survives a USB reset. A reset that lands just
+  before `go` can still leave it on a stale handle, so once the Mac is back
+  in recovery check that it reached boot stage 2. At stage 1 with the same
+  ApNonce `go` never ran: send it once more and fail if the Mac still isn't
+  at stage 2. Close the DFU handle when this fails.
 
 ## libimobiledevice-glue
 
