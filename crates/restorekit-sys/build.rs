@@ -542,10 +542,12 @@ fn patch_idevicerestore_sources(manifest: &Path, vendor_src: &Path, out: &Path) 
         // inside a work tree silently *skips* patches whose target paths are
         // ignored (it prints "Skipped patch" but still exits 0), leaving the
         // sources unpatched. `patch` has no repo awareness, so it applies them
-        // regardless of the surrounding worktree.
+        // regardless of the surrounding worktree. `-N` rejects a hunk that's
+        // already applied: without it, Apple's `patch` reverses the hunk and
+        // still exits 0.
         run(
             Command::new("patch")
-                .args(["-p1", "--no-backup-if-mismatch", "-i"])
+                .args(["-N", "-p1", "--no-backup-if-mismatch", "-i"])
                 .arg(&patch)
                 .current_dir(&root),
             &format!("apply {}", patch.file_name().unwrap().to_string_lossy()),
@@ -602,7 +604,7 @@ fn patch_autotools_sources(
         // POSIX `patch`, not `git apply`; see patch_idevicerestore_sources.
         run(
             Command::new("patch")
-                .args(["-p1", "--no-backup-if-mismatch", "-i"])
+                .args(["-N", "-p1", "--no-backup-if-mismatch", "-i"])
                 .arg(patch)
                 .current_dir(&root),
             &format!("apply {}", patch.file_name().unwrap().to_string_lossy()),
