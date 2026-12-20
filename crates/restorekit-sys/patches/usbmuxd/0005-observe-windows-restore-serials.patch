@@ -1,9 +1,20 @@
 diff --git a/src/usb.c b/src/usb.c
+index 484f37a..81efae9 100644
 --- a/src/usb.c
 +++ b/src/usb.c
-@@ -52,7 +52,25 @@
- // Apples usbmuxd, at least.
- #define NUM_RX_LOOPS 3
+@@ -66,6 +66,9 @@ struct usb_device {
+ 	int wMaxPacketSize;
+ 	uint64_t speed;
+ 	struct libusb_device_descriptor devdesc;
++#ifdef _WIN32
++	uint64_t serial_token;
++#endif
+ };
+ 
+ struct mode_context {
+@@ -85,6 +88,21 @@ static int devlist_failures;
+ static int device_polling;
+ static int device_hotplug = 1;
  
 +#ifdef _WIN32
 +/* The WinUSB backend's session data is the composite device's DEVINST.
@@ -20,17 +31,13 @@ diff --git a/src/usb.c b/src/usb.c
 +}
 +#endif
 +
- struct usb_device {
-+#ifdef _WIN32
-+	uint64_t serial_token;
-+#endif
- 	libusb_device_handle *handle;
- 	uint8_t bus, address;
- 	char serial[256];
-@@ -87,6 +105,13 @@
- 		return;
- 	}
+ static int submit_ctrl_transfer(struct usb_device *usbdev, struct libusb_transfer *transfer)
+ {
+ 	int res = libusb_submit_transfer(transfer);
+@@ -96,6 +114,13 @@ static int submit_ctrl_transfer(struct usb_device *usbdev, struct libusb_transfe
  
+ static void usb_disconnect(struct usb_device *dev)
+ {
 +#ifdef _WIN32
 +	if (dev->serial_token) {
 +		report_serial(dev->serial_token, NULL, 0);
@@ -38,10 +45,10 @@ diff --git a/src/usb.c b/src/usb.c
 +	}
 +#endif
 +
- 	// kill the rx xfer and tx xfers and try to make sure the callbacks
- 	// get called before we free the device
- 	FOREACH(struct libusb_transfer *xfer, &dev->rx_xfers) {
-@@ -281,6 +306,10 @@
+ 	if(!dev->handle) {
+ 		return;
+ 	}
+@@ -315,6 +340,10 @@ static void get_serial_callback(struct libusb_transfer *transfer)
  
  	/* De-unicode, taken from libusb */
  	unsigned char *data = libusb_control_transfer_get_data(transfer);
@@ -52,7 +59,7 @@ diff --git a/src/usb.c b/src/usb.c
  	for (di = 0, si = 2; si < data[0] && di < sizeof(usbdev->serial)-1; si += 2) {
  		if ((data[si] & 0x80) || (data[si + 1])) /* non-ASCII */
  			usbdev->serial[di++] = '?';
-@@ -903,7 +932,16 @@
+@@ -957,7 +986,16 @@ static int usb_device_add(libusb_device* dev)
  	usbmuxd_log(LL_INFO, "Found new device with v/p %04x:%04x at %d-%d", devdesc.idVendor, devdesc.idProduct, bus, address);
  	// No blocking operation can follow: it may be run in the libusb hotplug callback and libusb will refuse any
  	// blocking call
@@ -69,7 +76,7 @@ diff --git a/src/usb.c b/src/usb.c
  		usbmuxd_log(LL_WARNING, "Could not open device %d-%d: %s", bus, address, libusb_error_name(res));
  		return -1;
  	}
-@@ -911,6 +949,9 @@
+@@ -965,6 +1003,9 @@ static int usb_device_add(libusb_device* dev)
  	// Add the created handle to the device list, so we can close it in case of failure/disconnection
  	usbdev = malloc(sizeof(struct usb_device));
  	memset(usbdev, 0, sizeof(*usbdev));
