@@ -31,7 +31,7 @@ const cLibs = [
   ["libtatsu", "libtatsu", ["COPYING"], "LGPL-2.1"],
   ["libusbmuxd", "libusbmuxd", ["COPYING"], "LGPL-2.1"],
   ["libzip", "libzip", ["LICENSE"], "BSD-3-Clause"],
-  ["usbmuxd (Linux and Windows builds only)", "usbmuxd", ["COPYING.GPLv2"], "GPL-2.0"],
+  ["usbmuxd (Linux and Windows builds only)", "usbmuxd", ["COPYING.GPLv3"], "GPL-3.0"],
 ];
 
 let cSections = "";

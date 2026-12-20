@@ -203,7 +203,9 @@ compiles the patched copy.
   protocol together, and leave a device without one alone, logging that once
   per device so a stall at restore mode says why. Linux can activate
   a new configuration at the same address without a hotplug event, so the
-  periodic discovery pass stays on next to hotplug there.
+  periodic discovery pass stays on next to hotplug there. Keep the mobile
+  product IDs in sync with the driver and udev rules. The embedded server
+  leaves an unconfigured device without a mux interface alone.
 - `0002-switch-running-devices-on-request.patch` — with the first patch the
   server never moves a running iPhone or iPad, which boots into a
   configuration without its mux interface, so `recovery::enter` needed the
@@ -229,6 +231,17 @@ compiles the patched copy.
   mux frame, including headers, to 32 KiB when usbmuxd reports `05ac:12ac`
   at 480 Mb/s, its fallback for unknown speeds. The same Mac can expose a
   SuperSpeed interface with the same product ID.
+
+- `0006-stop-rx-during-disconnect.patch` — mark the device dead before
+  cancelling its transfers. A read that completes during cancellation
+  must retire without submitting a new read.
+- `0007-bound-disconnect-wait.patch` — `usb_disconnect` waited without a
+  deadline for its cancelled transfers, and the serial callback called it
+  from inside a libusb callback, where a pending transfer can't complete.
+  One stuck device stalled every other one. Let the serial callback mark
+  the device dead for the main loop to reap, and give up after 5 seconds:
+  log the transfers still pending and leave the device and its handle open
+  rather than free memory their callbacks still use.
 
 ## Updating a patch
 

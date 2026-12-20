@@ -17,7 +17,7 @@ desktop app's About tab for the full license texts):
   libplist, libimobiledevice-glue, libusbmuxd, libirecovery, libtatsu,
   libimobiledevice, idevicerestore .... LGPL-2.1-or-later
   libzip (https://libzip.org) ......... BSD-3-Clause
-  usbmuxd (Linux and Windows only) .... GPL-3.0-or-later
+  usbmuxd (Linux and Windows only) .... GPL-2.0-only OR GPL-3.0-only
 
 Because these libraries are linked statically, the LGPL relink provision is
 satisfied by the availability of this project's complete source, which lets
@@ -33,7 +33,7 @@ license of a compiled binary depends on which components it links:
   system daemon is used).
 
   Linux and Windows binaries additionally statically link usbmuxd, which is
-  GPL-3.0-or-later. A binary that links GPL-3.0 code is, as a combined work,
+  used here under GPL-3.0. A binary that links GPL-3.0 code is, as a combined work,
   conveyed under the GNU General Public License, version 3. GPL-3.0 is
   compatible with Apache-2.0 in this direction, so the restorekit source
   remains Apache-2.0, but the Linux and Windows release binaries as
