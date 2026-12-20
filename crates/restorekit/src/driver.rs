@@ -96,18 +96,29 @@ fn is_dongle_interface(instance_id: &str) -> bool {
 
 /// Instance ids of every present device.
 fn present_instance_ids() -> Result<Vec<String>> {
+    instance_ids(true)
+}
+
+/// Instance ids of every device Windows has a node for, or only the present
+/// ones.
+fn instance_ids(present: bool) -> Result<Vec<String>> {
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
         SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
         SetupDiGetDeviceInstanceIdW, DIGCF_ALLCLASSES, DIGCF_PRESENT, SP_DEVINFO_DATA,
     };
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 
+    let flags = if present {
+        DIGCF_ALLCLASSES | DIGCF_PRESENT
+    } else {
+        DIGCF_ALLCLASSES
+    };
     unsafe {
         let devices = SetupDiGetClassDevsW(
             std::ptr::null(),
             std::ptr::null(),
             std::ptr::null_mut(),
-            DIGCF_ALLCLASSES | DIGCF_PRESENT,
+            flags,
         );
         if devices == INVALID_HANDLE_VALUE as isize {
             return Err(Error::DriverInstall(
@@ -247,9 +258,10 @@ mod winusb {
         SetupDiEnumDriverInfoW, SetupDiGetDeviceInstallParamsW, SetupDiGetDriverInfoDetailW,
         SetupDiOpenDevRegKey, SetupDiOpenDeviceInfoW, SetupDiSetClassInstallParamsW,
         SetupDiSetDeviceInstallParamsW, DICS_FLAG_GLOBAL, DICS_PROPCHANGE, DIF_PROPERTYCHANGE,
-        DIREG_DEV, DIREG_DRV, DI_ENUMSINGLEINF, DI_FLAGSEX_ALLOWEXCLUDEDDRVS, HDEVINFO,
-        SPDIT_CLASSDRIVER, SP_CLASSINSTALL_HEADER, SP_DEVINFO_DATA, SP_DEVINSTALL_PARAMS_W,
-        SP_DRVINFO_DATA_V2_W, SP_DRVINFO_DETAIL_DATA_W, SP_PROPCHANGE_PARAMS,
+        DIF_REMOVE, DIREG_DEV, DIREG_DRV, DI_ENUMSINGLEINF, DI_FLAGSEX_ALLOWEXCLUDEDDRVS,
+        DI_REMOVEDEVICE_GLOBAL, HDEVINFO, SPDIT_CLASSDRIVER, SP_CLASSINSTALL_HEADER,
+        SP_DEVINFO_DATA, SP_DEVINSTALL_PARAMS_W, SP_DRVINFO_DATA_V2_W, SP_DRVINFO_DETAIL_DATA_W,
+        SP_PROPCHANGE_PARAMS, SP_REMOVEDEVICE_PARAMS,
     };
     use windows_sys::Win32::Foundation::{GetLastError, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Registry::{
@@ -418,6 +430,32 @@ mod winusb {
             }
         }
 
+        /// Remove the device's node, connected or not, so Windows chooses its
+        /// driver again when the device next appears.
+        fn remove(&self) -> Result<()> {
+            unsafe {
+                let params = SP_REMOVEDEVICE_PARAMS {
+                    ClassInstallHeader: SP_CLASSINSTALL_HEADER {
+                        cbSize: std::mem::size_of::<SP_CLASSINSTALL_HEADER>() as u32,
+                        InstallFunction: DIF_REMOVE,
+                    },
+                    Scope: DI_REMOVEDEVICE_GLOBAL,
+                    HwProfile: 0,
+                };
+                if SetupDiSetClassInstallParamsW(
+                    self.set,
+                    &self.data,
+                    &params.ClassInstallHeader,
+                    std::mem::size_of::<SP_REMOVEDEVICE_PARAMS>() as u32,
+                ) == 0
+                    || SetupDiCallClassInstaller(DIF_REMOVE, self.set, &self.data) == 0
+                {
+                    return Err(err("removing the device"));
+                }
+                Ok(())
+            }
+        }
+
         /// Install `winusb.inf`'s "WinUsb Device" on this device. Its hardware
         /// id (`USB\MS_COMP_WINUSB`) doesn't match the device, so allow
         /// non-matching drivers and offer only that one INF.
@@ -534,6 +572,16 @@ mod winusb {
         })
     }
 
+    /// Remove `instance_id`'s node if it has plain WinUSB with `guid`
+    /// registered. Returns whether it did.
+    pub(super) fn release(instance_id: &str, guid: &str) -> Result<bool> {
+        if !is_bound(instance_id, guid) {
+            return Ok(false);
+        }
+        Device::open(instance_id)?.remove()?;
+        Ok(true)
+    }
+
     /// Give `instance_id` plain WinUSB with `guid` as its interface GUID:
     /// write the GUID, then install Windows' WinUSB, or restart the device if
     /// it already has it so WinUSB registers the GUID.
@@ -564,15 +612,21 @@ mod winusb {
 pub const RESTORE_WATCH_ARG: &str = "--rk-bind-restore-mode";
 
 /// RAII guard for the elevated restore-mode driver watcher. Dropping it removes
-/// the liveness file, which is the watcher's signal to exit.
+/// the liveness file, which is the watcher's signal to exit, and waits for a
+/// watcher running in this process, so it can release its interfaces before
+/// the process exits.
 pub struct RestoreWatcherGuard {
     liveness: std::path::PathBuf,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for RestoreWatcherGuard {
     fn drop(&mut self) {
         // Removing the liveness file tells the watcher to stop.
         let _ = std::fs::remove_file(&self.liveness);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -582,9 +636,10 @@ impl Drop for RestoreWatcherGuard {
 /// In restore mode the Mac becomes a USB composite whose data interface
 /// (`…&RESTORE_MODE&MI_00`) is claimed by Apple's `appleusb.inf`, whose WinUSB
 /// variant libusb can't open (`winusbx_open` → ERROR_NOT_SUPPORTED). Windows
-/// re-installs Apple's driver each time the Mac enters restore mode, so the
-/// binding has to happen then, which needs admin: the restore relaunches this
-/// binary elevated (one UAC) to run [`run_restore_mode_watch_worker`].
+/// installs Apple's driver when it creates the interface's node, so the
+/// binding has to happen as the Mac enters restore mode, which needs admin: the
+/// restore relaunches this binary elevated (one UAC) to run
+/// [`run_restore_mode_watch_worker`].
 ///
 /// Returns `None` if the watcher couldn't be launched (e.g. UAC declined). The
 /// watcher runs until the returned guard is dropped.
@@ -604,8 +659,11 @@ pub fn spawn_restore_mode_watcher() -> Option<RestoreWatcherGuard> {
     // restorekit).
     if is_elevated() {
         let live = liveness.clone();
-        std::thread::spawn(move || run_restore_mode_watch_worker(&live));
-        return Some(RestoreWatcherGuard { liveness });
+        let thread = std::thread::spawn(move || run_restore_mode_watch_worker(&live));
+        return Some(RestoreWatcherGuard {
+            liveness,
+            thread: Some(thread),
+        });
     }
 
     let exe = match std::env::current_exe() {
@@ -621,7 +679,10 @@ pub fn spawn_restore_mode_watcher() -> Option<RestoreWatcherGuard> {
         return None;
     }
 
-    Some(RestoreWatcherGuard { liveness })
+    Some(RestoreWatcherGuard {
+        liveness,
+        thread: None,
+    })
 }
 
 /// Is this process running with an elevated (administrator) token?
@@ -748,8 +809,9 @@ fn open_watch_log() -> Option<std::fs::File> {
 ///   the Mac changes modes during a restore, and each mode is a new device.
 ///
 /// It keeps watching after a Mac leaves restore mode, since one watcher can
-/// serve every restore a shared usbmuxd runs. Logs what it did to
-/// [`restore_watch_log`].
+/// serve every restore a shared usbmuxd runs. When it stops, it removes the
+/// nodes of restore-mode interfaces left on WinUSB, so Windows picks their
+/// driver again the next time. Logs what it did to [`restore_watch_log`].
 pub fn run_restore_mode_watch_worker(liveness: &std::path::Path) {
     use std::collections::HashMap;
     use std::io::Write;
@@ -797,6 +859,25 @@ pub fn run_restore_mode_watch_worker(liveness: &std::path::Path) {
         note("restore ended".into());
     } else {
         note("owner exited".into());
+    }
+    release_restore_mode_interfaces(&mut note);
+}
+
+/// Remove the node of every restore-mode interface on plain WinUSB, connected
+/// or not. Windows keeps a node's driver, so the Mac's next restore mode would
+/// otherwise come up on WinUSB again, where Apple's own usbmuxd (Apple
+/// Devices) can't reach it. A new node gets the driver Windows picks: Apple's,
+/// where installed.
+fn release_restore_mode_interfaces(note: &mut impl FnMut(String)) {
+    for id in instance_ids(false).unwrap_or_default() {
+        if bind_guid(&id) != Some(GUID_RESTORE) {
+            continue;
+        }
+        match winusb::release(&id, GUID_RESTORE) {
+            Ok(true) => note(format!("released {id}")),
+            Ok(false) => {}
+            Err(e) => note(format!("releasing {id} failed: {e}")),
+        }
     }
 }
 

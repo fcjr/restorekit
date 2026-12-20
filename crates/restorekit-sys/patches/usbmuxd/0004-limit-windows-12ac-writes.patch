@@ -1,0 +1,19 @@
+diff --git a/src/device.c b/src/device.c
+--- a/src/device.c
++++ b/src/device.c
+@@ -381,7 +381,14 @@ int device_start_connect(int device_id, uint16_t dport, struct mux_client *client)
+ 	conn->tx_win = 131072;
+ 	conn->rx_recvd = 0;
+ 	conn->flags = 0;
+-	conn->max_payload = USB_MTU - sizeof(struct mux_header) - sizeof(struct tcphdr);
++	uint32_t mtu = USB_MTU;
++#ifdef _WIN32
++	/* On the Neo's High Speed restore interface behind AppleKIS, a 48 KiB
++	 * write causes a USB read overrun. Keep the entire mux frame within 32 KiB. */
++	if (usb_get_pid(dev->usbdev) == 0x12ac && usb_get_speed(dev->usbdev) == 480000000)
++		mtu = 32 * 1024;
++#endif
++	conn->max_payload = mtu - sizeof(struct mux_header) - sizeof(struct tcphdr);
+ 
+ 	conn->ob_buf = malloc(CONN_OUTBUF_SIZE);
+ 	conn->ob_capacity = CONN_OUTBUF_SIZE;

@@ -1,0 +1,34 @@
+--- a/src/libirecovery.c
++++ b/src/libirecovery.c
+@@ -51,6 +51,7 @@
+ #include <pthread.h>
+ #include <stdbool.h>
+ #include <dispatch/dispatch.h>
++#include <time.h>
+ #endif
+ #else
+ #define WIN32_LEAN_AND_MEAN
+@@ -2692,7 +2693,23 @@
+ 	}
+ 
+ 	size_t rcvSize = sizeof(di);
++#ifdef HAVE_IOKIT
++	/* A busy deviceinterfaced can refuse GET_INFO. On the initial probe
++	 * that loses the only device-add event. The transport returns just a
++	 * boolean, so retry only this read, and only after a quick failure. */
++	uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
++#endif
+ 	err = irecv_kis_request(client, &req, sizeof(req), &di.hdr, &rcvSize);
++#ifdef HAVE_IOKIT
++	for (int retry = 0; client->kis_dic && err == IRECV_E_USB_UPLOAD && retry < 4; retry++) {
++		if (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start >= 100 * NSEC_PER_MSEC) {
++			break;
++		}
++		usleep(20000);
++		rcvSize = sizeof(di);
++		err = irecv_kis_request(client, &req, sizeof(req), &di.hdr, &rcvSize);
++	}
++#endif
+ 	if (err != IRECV_E_SUCCESS) {
+ 		debug("Failed to send KIS request, error %d\n", err);
+ 		return err;

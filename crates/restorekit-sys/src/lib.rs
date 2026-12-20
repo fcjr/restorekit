@@ -326,11 +326,15 @@ pub type plist_t = *mut c_void;
 // idevice_error_t (libimobiledevice.h) and lockdownd_error_t (lockdown.h).
 pub const IDEVICE_E_SUCCESS: c_int = 0;
 pub const LOCKDOWN_E_SUCCESS: c_int = 0;
+pub const LOCKDOWN_E_SSL_ERROR: c_int = -5;
+pub const LOCKDOWN_E_RECEIVE_TIMEOUT: c_int = -7;
 pub const LOCKDOWN_E_PASSWORD_PROTECTED: c_int = -17;
 pub const LOCKDOWN_E_USER_DENIED_PAIRING: c_int = -18;
 pub const LOCKDOWN_E_PAIRING_DIALOG_RESPONSE_PENDING: c_int = -19;
 pub const LOCKDOWN_E_INVALID_HOST_ID: c_int = -21;
 pub const LOCKDOWN_E_SESSION_INACTIVE: c_int = -23;
+pub const LOCKDOWN_E_PAIRING_PROHIBITED_OVER_THIS_CONNECTION: c_int = -36;
+pub const LOCKDOWN_E_MC_PROTECTED: c_int = -38;
 pub const LOCKDOWN_E_MC_CHALLENGE_REQUIRED: c_int = -39;
 
 // libplist's `plist_type`.
@@ -357,6 +361,12 @@ extern "C" {
         device: idevice_t,
         client: *mut lockdownd_client_t,
         label: *const c_char,
+    ) -> c_int;
+    pub fn lockdownd_start_session(
+        client: lockdownd_client_t,
+        host_id: *const c_char,
+        session_id: *mut *mut c_char,
+        ssl_enabled: *mut c_int,
     ) -> c_int;
     pub fn lockdownd_client_free(client: lockdownd_client_t) -> c_int;
     /// The service's type; free it with [`plist_mem_free`].
@@ -395,6 +405,12 @@ extern "C" {
     /// null, ahead of that variable. `enable` 0 goes back to the variable. Our
     /// patch to libusbmuxd (patches/libusbmuxd).
     pub fn libusbmuxd_set_thread_socket_address(enable: c_int, address: *const c_char);
+    pub fn plist_from_memory(
+        data: *const c_char,
+        size: u32,
+        node: *mut plist_t,
+        format: *mut c_int,
+    ) -> c_int;
     pub fn plist_new_dict() -> plist_t;
     pub fn plist_new_bool(val: u8) -> plist_t;
     pub fn plist_new_data(val: *const c_char, length: u64) -> plist_t;
@@ -421,6 +437,7 @@ extern "C" {
     fn restorekit_usbmuxd_stop();
     fn restorekit_usbmuxd_cleanup();
     fn restorekit_usbmuxd_set_switch_running(on: c_int);
+    fn restorekit_usbmuxd_set_eligibility(admit: Option<extern "C" fn(c_int, c_int) -> c_int>);
     fn restorekit_usbmuxd_set_config_dir(path: *const c_char) -> c_int;
 }
 
@@ -430,6 +447,15 @@ extern "C" {
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub fn usbmuxd_set_switch_running(on: bool) {
     unsafe { restorekit_usbmuxd_set_switch_running(on.into()) }
+}
+
+/// Serve only the devices `admit` accepts, by bus number and address, and
+/// switch the running iPhones and iPads among them to their mux configuration
+/// whenever they appear. `None` restores the default. Call while the server
+/// isn't running.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub fn usbmuxd_set_eligibility(admit: Option<extern "C" fn(c_int, c_int) -> c_int>) {
+    unsafe { restorekit_usbmuxd_set_eligibility(admit) }
 }
 
 /// Keep the embedded server's pair records and SystemBUID in `path` (created

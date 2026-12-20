@@ -107,7 +107,11 @@ struct ObliterationScan {
 
 impl ObliterationScan {
     fn observe(&mut self, line: &str) {
-        let l = line.to_ascii_lowercase();
+        // idevicerestore delivers the entire previous restore log in one callback.
+        // Only a standalone message can attest to the current wipe.
+        if line.contains(['\r', '\n']) {
+            return;
+        }
         // Primary signal, verified on a real M1 (MacBookPro17,1) erase restore:
         // the device forwards its effaceable-media-key wipe to the host as a
         // restore checkpoint, e.g.
@@ -115,13 +119,12 @@ impl ObliterationScan {
         // `result=0` is success; any non-zero code is a failed wipe. The
         // "started" line has no `result=` and is ignored. This crosses the USB
         // link; `restored_update`'s on-device syslog string does not.
-        if l.contains("format_effaceable_storage") {
-            if let Some(code) = l
-                .split("result=")
-                .nth(1)
-                .and_then(|s| s.split_whitespace().next())
+        if let Some(checkpoint) = line.strip_prefix("Checkpoint completed id: ") {
+            if let Some(code) = checkpoint
+                .split_once(" (format_effaceable_storage) result=")
+                .and_then(|(_, result)| result.parse::<i64>().ok())
             {
-                if code == "0" {
+                if code == 0 {
                     self.confirmed.get_or_insert_with(|| line.to_string());
                 } else {
                     self.failed.get_or_insert_with(|| line.to_string());
@@ -136,6 +139,7 @@ impl ObliterationScan {
             "error formatting effaceable storage",
         ];
         const OK: &[&str] = &["effaceable storage formatted successfully"];
+        let l = line.to_ascii_lowercase();
         if self.failed.is_none() && FAIL.iter().any(|m| l.contains(m)) {
             self.failed = Some(line.to_string());
         } else if self.confirmed.is_none() && OK.iter().any(|m| l.contains(m)) {
@@ -275,38 +279,56 @@ const RESTORE_ATTEMPTS: u32 = 5;
 /// mode" before the device reappeared.
 const RESTORE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// Whether a failed restore is worth retrying: the log tail indicates the
-/// device connection dropped mid-transfer rather than a real restore error
-/// (bad firmware, TSS rejection, ...).
-fn is_transient_failure(err: &Error) -> bool {
-    const MARKERS: &[&str] = &[
-        // libimobiledevice property-list-service short write (e.g. -256).
-        "Failed to send data",
-        // restored read side dropped.
-        "Could not read data",
-        "Unable to receive message from FDR",
-        "usb_bulk_transfer",
-        // The target dropped off USB during the DFU→recovery reboot while the
-        // stage-1 (iBEC/RestoreDCP) components were going over — almost always
-        // recovers on another attempt once the device settles.
-        "Unable to place device into recovery mode from DFU mode",
-        "Unable to send iBoot stage 1 components",
-    ];
-    // The ASR filesystem push dropping mid-transfer (flaky USB) is transient, but
-    // its signature gets buried: the device emits dozens of trailing errors (the
-    // per-chunk send retries, then "Unable to discover device mode") that push
-    // the real marker out of the short display tail. So scan a much larger slice
-    // of the just-failed attempt's captured log for the ASR-drop signature.
-    // These are specific to the transport push and never appear in a genuine
-    // restore-operation failure, so they won't cause those to retry.
-    const TRANSPORT_MARKERS: &[&str] = &["Unable to send data to ASR", "Unable to send filesystem"];
-    let Error::RestoreFailed { log_tail, .. } = err else {
-        return false;
-    };
-    MARKERS.iter().any(|m| log_tail.contains(m))
-        || TRANSPORT_MARKERS
+/// The ASR filesystem push dropping mid-transfer (flaky USB) is transient, but
+/// its signature gets buried: the device emits dozens of trailing errors (the
+/// per-chunk send retries, then "Unable to discover device mode") that push
+/// the real marker out of the short display tail. So [`failure_log_tail`]
+/// carries the ASR-drop line into `log_tail` from the attempt's whole captured
+/// log. These are specific to the transport push and never appear in a genuine
+/// restore-operation failure, so they won't cause those to retry.
+const TRANSPORT_MARKERS: &[&str] = &["Unable to send data to ASR", "Unable to send filesystem"];
+
+/// A failed attempt's `log_tail`: its last error lines (`tail`), led by the
+/// first ASR-drop line in its whole captured `log` when the tail no longer
+/// shows one, so the failure can be classified from the error alone.
+fn failure_log_tail(tail: String, log: &str) -> String {
+    let shows = |s: &str| TRANSPORT_MARKERS.iter().any(|m| s.contains(m));
+    if shows(&tail) {
+        return tail;
+    }
+    match log.lines().find(|line| shows(line)) {
+        Some(drop) => format!("{drop}\n...\n{tail}"),
+        None => tail,
+    }
+}
+
+impl Error {
+    /// Whether another attempt can recover from this failed restore: the
+    /// device connection dropped mid-transfer rather than the restore itself
+    /// failing (bad firmware, TSS rejection, ...). Decided from the error
+    /// alone, so it can be asked anywhere, any time after the attempt.
+    pub fn is_transient_restore_failure(&self) -> bool {
+        const MARKERS: &[&str] = &[
+            // libimobiledevice property-list-service short write (e.g. -256).
+            "Failed to send data",
+            // restored read side dropped.
+            "Could not read data",
+            "Unable to receive message from FDR",
+            "usb_bulk_transfer",
+            // The target dropped off USB during the DFU→recovery reboot while the
+            // stage-1 (iBEC/RestoreDCP) components were going over — almost always
+            // recovers on another attempt once the device settles.
+            "Unable to place device into recovery mode from DFU mode",
+            "Unable to send iBoot stage 1 components",
+        ];
+        let Error::RestoreFailed { log_tail, .. } = self else {
+            return false;
+        };
+        MARKERS
             .iter()
-            .any(|m| sys::error_tail(500).contains(m))
+            .chain(TRANSPORT_MARKERS)
+            .any(|m| log_tail.contains(m))
+    }
 }
 
 /// Appended to a restore that failed loading iBoot's stage-1 firmware even
@@ -496,7 +518,7 @@ fn run(
                 progress(Event::Done);
                 return Ok(obliteration);
             }
-            Err(e) if attempt < attempts && is_transient_failure(&e) => {
+            Err(e) if attempt < attempts && e.is_transient_restore_failure() => {
                 progress(Event::RestoreRetrying {
                     attempt,
                     max_attempts: attempts,
@@ -695,7 +717,7 @@ fn run_once(
                         let log_tail = if tail.is_empty() {
                             format!("idevicerestore_start returned {rc}")
                         } else {
-                            tail
+                            failure_log_tail(tail, &sys::error_tail(500))
                         };
                         let mut status = 0;
                         let device = (sys::idevicerestore_get_final_status(client, &mut status)
@@ -748,6 +770,39 @@ mod tests {
     }
 
     #[test]
+    fn prior_restore_logs_cannot_supply_erase_evidence() {
+        let mut scan = ObliterationScan::default();
+        scan.observe(
+            "Previous Restore Log Received:\n\
+             unrelated operation: result=0\n\
+             CHECKPOINT BEGIN: RESTORED:[0x061F] format_effaceable_storage",
+        );
+        assert_eq!(scan.result(), Obliteration::Unconfirmed);
+        scan.observe("Previous Restore Log Received:\nfailed to format effaceable storage");
+        assert_eq!(scan.result(), Obliteration::Unconfirmed);
+
+        let current = "Checkpoint completed id: 0x61F (format_effaceable_storage) result=0";
+        scan.observe(current);
+        assert_eq!(
+            scan.result(),
+            Obliteration::Confirmed {
+                evidence: current.into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_wipe_needs_its_own_completed_checkpoint_result() {
+        let mut scan = ObliterationScan::default();
+        scan.observe("Checkpoint started   id: 0x61F (format_effaceable_storage) result=0");
+        scan.observe("Checkpoint completed id: 0x123 (other) result=0: format_effaceable_storage");
+        scan.observe("Checkpoint completed id: 0x61F (format_effaceable_storage) result=unknown");
+        assert_eq!(scan.result(), Obliteration::Unconfirmed);
+        scan.observe("Checkpoint completed id: 0x61F (format_effaceable_storage) result=-1");
+        assert!(matches!(scan.result(), Obliteration::Failed { .. }));
+    }
+
+    #[test]
     fn obliteration_scan_classifies_signals() {
         // The real host-visible signal (verified on an M1 erase restore): a
         // restore checkpoint with a result code. The "started" line is not a
@@ -782,9 +837,9 @@ mod tests {
         let tail = || "Could not read data (-2). Aborting.".to_string();
         let reported = failure(-11, Some(DeviceStatus(6)), tail());
         assert!(reported.to_string().contains("Disk Failure (6)"));
-        assert!(!is_transient_failure(&reported));
+        assert!(!reported.is_transient_restore_failure());
         // The connection dropped before the device reported anything.
-        assert!(is_transient_failure(&failure(-11, None, tail())));
+        assert!(failure(-11, None, tail()).is_transient_restore_failure());
         // The device finished, then a request on the host failed.
         assert!(matches!(
             failure(-14, Some(DeviceStatus(0)), tail()),
@@ -809,15 +864,46 @@ mod tests {
                        ipsw_extract_send: send failed"
                 .into(),
         };
-        assert!(is_transient_failure(&transport));
+        assert!(transport.is_transient_restore_failure());
 
         let real = Error::RestoreFailed {
             status: -1,
             log_tail: "unable to get SHSH blobs for this device".into(),
         };
-        assert!(!is_transient_failure(&real));
+        assert!(!real.is_transient_restore_failure());
 
-        assert!(!is_transient_failure(&Error::WaitTimeout));
+        assert!(!Error::WaitTimeout.is_transient_restore_failure());
+    }
+
+    #[test]
+    fn a_buried_asr_drop_is_carried_into_the_error() {
+        let tail = "Unable to discover device mode".to_string();
+        let log = "Sending filesystem now...\n\
+                   Unable to send data to ASR (-1)\n\
+                   ERROR: Unable to send data to ASR (-1)\n\
+                   Unable to discover device mode";
+        let log_tail = failure_log_tail(tail.clone(), log);
+        assert_eq!(
+            log_tail,
+            "Unable to send data to ASR (-1)\n...\nUnable to discover device mode"
+        );
+        let failed = |log_tail| Error::RestoreFailed {
+            status: -1,
+            log_tail,
+        };
+        assert!(failed(log_tail).is_transient_restore_failure());
+
+        // No ASR drop anywhere: the tail stays as it was, and isn't transient.
+        let plain = failure_log_tail(
+            tail.clone(),
+            "unable to get SHSH blobs\nUnable to discover device mode",
+        );
+        assert_eq!(plain, tail);
+        assert!(!failed(plain).is_transient_restore_failure());
+
+        // Already in the tail: not repeated.
+        let shown = "Unable to send filesystem".to_string();
+        assert_eq!(failure_log_tail(shown.clone(), &shown), shown);
     }
 
     #[test]

@@ -383,6 +383,13 @@ void restorekit_usbmuxd_set_switch_running(int on)
     usb_set_switch_running(on);
 }
 
+/* Serve only the devices `admit` accepts (patches/usbmuxd/0003). Takes effect
+ * on the next discovery pass. */
+void restorekit_usbmuxd_set_eligibility(int (*admit)(int bus, int address))
+{
+    usb_set_eligibility(admit);
+}
+
 /* Where the server keeps pair records and its SystemBUID, in place of the
  * root-only system directory. Call before restorekit_usbmuxd_start. */
 int restorekit_usbmuxd_set_config_dir(const char *path)
