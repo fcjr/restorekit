@@ -1239,15 +1239,20 @@ pub fn from_usb(info: &nusb::DeviceInfo) -> Device {
     from_usb_with(info, crate::kis::identify)
 }
 
-/// Like [`from_usb`], but make one KIS identity request without consulting or
-/// updating the enumeration cache. A Linux bus address can be reused between
-/// scans. Call this before relying on the identity at a particular port.
+/// Like [`from_usb`], but read a KIS device's identity now, without consulting
+/// or updating the enumeration cache. A Linux bus address can be reused
+/// between scans. Call this before relying on the identity at a particular
+/// port.
 ///
-/// This blocks and requires exclusive access to the KIS interface. A failed
-/// request leaves the device unidentified. Other USB modes use the same
-/// descriptors as [`from_usb`].
+/// This blocks, and the caller must not use the device while it runs: on
+/// Linux, and on Windows over WinUSB, the read claims the device's interface.
+/// On macOS a device a restore holds isn't asked. It reports that restore's
+/// identity: another process's from the restore's lock file, this process's
+/// own as it recorded it on taking the device. A failed read leaves the
+/// device unidentified. Other USB modes use the same descriptors as
+/// [`from_usb`].
 pub fn from_usb_uncached(info: &nusb::DeviceInfo) -> Device {
-    from_usb_with(info, crate::kis::read)
+    from_usb_with(info, crate::kis::read_uncached)
 }
 
 fn from_usb_with(

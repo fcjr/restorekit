@@ -179,7 +179,22 @@ fn settle(read: Read, last: Option<&Read>) -> Read {
     }
 }
 
-pub(crate) fn read(info: &nusb::DeviceInfo) -> Read {
+/// Read the KIS device behind `info` now, past the cache. On macOS a Mac
+/// this process's restore holds isn't asked, as libirecovery here may be
+/// mid-transfer with it: it answers with the identity the restore recorded.
+pub(crate) fn read_uncached(info: &nusb::DeviceInfo) -> Read {
+    #[cfg(target_os = "macos")]
+    if let Some(serial) = claim::own_note(info.location_id()) {
+        return if serial.is_empty() {
+            Read::Failed
+        } else {
+            Read::Serial(serial)
+        };
+    }
+    read(info)
+}
+
+fn read(info: &nusb::DeviceInfo) -> Read {
     #[cfg(target_os = "windows")]
     if info
         .driver()
@@ -304,6 +319,20 @@ pub(crate) mod claim {
         INSTALLED.call_once(|| unsafe {
             sys::irecv_set_kis_filter(Some(excluded));
         });
+    }
+
+    /// The identity this process's restore left in the lock file of the Mac
+    /// it holds at `location` (empty if it left none). `None` when this
+    /// process holds no Mac there.
+    pub(crate) fn own_note(location: u32) -> Option<String> {
+        if own() != Some(location) {
+            return None;
+        }
+        let mut note = String::new();
+        if let Some(mut file) = lock::held(&name(location)) {
+            let _ = file.read_to_string(&mut note);
+        }
+        Some(note)
     }
 
     /// Held for the length of a restore; see [`hold`].
