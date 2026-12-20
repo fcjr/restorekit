@@ -70,9 +70,9 @@ pub(crate) enum Read {
 /// arrival, so the first request can land before it's ready.
 const ARRIVAL_GRACE: Duration = Duration::from_secs(3);
 
-/// One arrival of a device on the bus. The device id alone already changes
-/// with each arrival on macOS (a registry entry id) and Linux (bus and
-/// address). Windows keeps the device instance, and so the id, for whatever
+/// macOS gives each arrival a new registry entry ID. On Linux the bus and
+/// address can be reused, so eviction depends on observing the absence.
+/// Windows keeps the device instance, and so the id, for whatever
 /// arrives at the same port, and may hand out the same bus address again, so
 /// add the time Windows recorded this arrival.
 type Arrival = (nusb::DeviceId, u64);
@@ -145,6 +145,21 @@ fn settle(read: Read, last: Option<&Read>) -> Read {
         (Read::Failed, Some(Read::NotInDfu)) => Read::NotInDfu,
         (read, _) => read,
     }
+}
+
+/// Read the KIS device behind `info` now, past the cache. On macOS a Mac
+/// this process's restore holds isn't asked, as libirecovery here may be
+/// mid-transfer with it: it answers with the identity the restore recorded.
+pub(crate) fn read_uncached(info: &nusb::DeviceInfo) -> Read {
+    #[cfg(target_os = "macos")]
+    if let Some(serial) = claim::own_note(info.location_id()) {
+        return if serial.is_empty() {
+            Read::Failed
+        } else {
+            Read::Serial(serial)
+        };
+    }
+    read(info)
 }
 
 fn read(info: &nusb::DeviceInfo) -> Read {
@@ -377,6 +392,20 @@ pub(crate) mod claim {
         INSTALLED.call_once(|| unsafe {
             sys::irecv_set_kis_filter(Some(excluded));
         });
+    }
+
+    /// The identity this process's restore left in the lock file of the Mac
+    /// it holds at `location` (empty if it left none). `None` when this
+    /// process holds no Mac there.
+    pub(crate) fn own_note(location: u32) -> Option<String> {
+        if own() != Some(location) {
+            return None;
+        }
+        let mut note = String::new();
+        if let Some(mut file) = lock::held(&name(location)) {
+            let _ = file.read_to_string(&mut note);
+        }
+        Some(note)
     }
 
     /// Held for the length of a restore; see [`hold`].

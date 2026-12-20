@@ -1264,10 +1264,33 @@ pub fn usb_serial_number(info: &nusb::DeviceInfo) -> Option<String> {
 /// retries for up to a few seconds while the host finishes attaching it. Don't
 /// call it from a hotplug callback or an async task.
 pub fn from_usb(info: &nusb::DeviceInfo) -> Device {
+    from_usb_with(info, crate::kis::identify)
+}
+
+/// Like [`from_usb`], but read a KIS device's identity now, without consulting
+/// or updating the enumeration cache. A Linux bus address can be reused
+/// between scans. Call this before relying on the identity at a particular
+/// port.
+///
+/// This blocks, and the caller must not use the device while it runs: on
+/// Linux, and on Windows over WinUSB, the read claims the device's interface.
+/// On macOS a device a restore holds isn't asked. It reports that restore's
+/// identity: another process's from the restore's lock file, this process's
+/// own as it recorded it on taking the device. A failed read leaves the
+/// device unidentified. Other USB modes use the same descriptors as
+/// [`from_usb`].
+pub fn from_usb_uncached(info: &nusb::DeviceInfo) -> Device {
+    from_usb_with(info, crate::kis::read_uncached)
+}
+
+fn from_usb_with(
+    info: &nusb::DeviceInfo,
+    kis: fn(&nusb::DeviceInfo) -> crate::kis::Read,
+) -> Device {
     let (vendor, product) = (info.vendor_id(), info.product_id());
     let mut kis_in_dfu = true;
     let serial = match UsbMode::from_ids(vendor, product) {
-        UsbMode::Kis => match crate::kis::identify(info) {
+        UsbMode::Kis => match kis(info) {
             crate::kis::Read::Serial(s) => Some(s),
             crate::kis::Read::NotInDfu => {
                 kis_in_dfu = false;
