@@ -101,6 +101,14 @@ compiles the patched copy.
   in recovery check that it reached boot stage 2. At stage 1 with the same
   ApNonce `go` never ran: send it once more and fail if the Mac still isn't
   at stage 2. Close the DFU handle when this fails.
+- `0017-report-interrupted-firmware-command.patch` — if a Mac at boot stage 2
+  vanishes during a `firmware` command, libirecovery can report no device,
+  an unknown error, or (on Windows, and libusb's I/O error) a USB status
+  error. Wait at least a second for 0016's counter to record the removal
+  of its ECID, then require it back in the same mode with the same ApNonce
+  and boot stage. The command may have run, so never send it again in that
+  session. End the attempt with `idevicerestore_firmware_interrupted` set
+  and let a caller with DFU control start the Mac over.
 
 ## libimobiledevice-glue
 
