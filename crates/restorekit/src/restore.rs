@@ -301,14 +301,8 @@ impl Error {
     /// failing (bad firmware, TSS rejection, ...). Decided from the error
     /// alone, so it can be asked anywhere, any time after the attempt.
     ///
-    /// Start a Mac from fresh DFU. After [`Error::FirmwareInterrupted`] the
-    /// same iBoot may still be running and may have executed the command.
+    /// False for [`Error::FirmwareInterrupted`]: see [`Error::needs_fresh_dfu`].
     pub fn is_transient_restore_failure(&self) -> bool {
-        matches!(self, Error::FirmwareInterrupted { .. }) || self.retry_from_detection()
-    }
-
-    // Device detection alone cannot force a Mac back to DFU.
-    fn retry_from_detection(&self) -> bool {
         const MARKERS: &[&str] = &[
             // libimobiledevice property-list-service short write (e.g. -256).
             "Failed to send data",
@@ -336,6 +330,13 @@ impl Error {
             .iter()
             .chain(TRANSPORT_MARKERS)
             .any(|m| log_tail.contains(m))
+    }
+
+    /// Whether another attempt can only start once the Mac is back in DFU
+    /// mode. Retrying from device detection would pick up the same iBoot,
+    /// which may already have run the interrupted firmware command.
+    pub fn needs_fresh_dfu(&self) -> bool {
+        matches!(self, Error::FirmwareInterrupted { .. })
     }
 }
 
@@ -526,7 +527,7 @@ fn run(
                 progress(Event::Done);
                 return Ok(obliteration);
             }
-            Err(e) if attempt < attempts && e.retry_from_detection() => {
+            Err(e) if attempt < attempts && e.is_transient_restore_failure() => {
                 progress(Event::RestoreRetrying {
                     attempt,
                     max_attempts: attempts,
@@ -822,11 +823,13 @@ mod tests {
         let earlier_drop = failure(-2, None, false, format!("usb_bulk_transfer\n{}", tail()));
         assert!(!earlier_drop.is_transient_restore_failure());
         let interrupted = failure(-2, None, true, tail());
-        assert!(interrupted.is_transient_restore_failure());
-        assert!(!interrupted.retry_from_detection());
+        assert!(interrupted.needs_fresh_dfu());
+        assert!(!interrupted.is_transient_restore_failure());
+        assert!(interrupted.to_string().contains("DFU mode"));
         let rejected = failure(-2, Some(DeviceStatus(6)), true, tail());
         assert!(matches!(rejected, Error::DeviceReportedFailure { .. }));
         assert!(!rejected.is_transient_restore_failure());
+        assert!(!rejected.needs_fresh_dfu());
     }
 
     #[test]

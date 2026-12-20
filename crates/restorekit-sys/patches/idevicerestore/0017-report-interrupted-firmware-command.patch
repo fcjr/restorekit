@@ -27,7 +27,7 @@ index b46ba14..057c217 100644
   * OS sent during the current restore attempt. A finished restore reports 0
   * and a verification error reports 0xFFFFFFFFFFFFFFFF. Returns -1 if no
 diff --git a/src/recovery.c b/src/recovery.c
-index 9aaa215..0a1d321 100644
+index 9aaa215..dd5090d 100644
 --- a/src/recovery.c
 +++ b/src/recovery.c
 @@ -166,6 +166,7 @@ int recovery_enter_restore(struct idevicerestore_client_t* client, plist_t build
@@ -38,7 +38,7 @@ index 9aaa215..0a1d321 100644
  	if (boot_stage > 0) {
  		logger(LL_INFO, "iBoot boot-stage=%s\n", value);
  		free(value);
-@@ -421,6 +422,33 @@ int recovery_send_component(struct idevicerestore_client_t* client, plist_t buil
+@@ -421,6 +422,35 @@ int recovery_send_component(struct idevicerestore_client_t* client, plist_t buil
  	return 0;
  }
  
@@ -51,10 +51,12 @@ index 9aaa215..0a1d321 100644
 +		return 0;
 +	}
 +
-+	/* The removal callback can follow the transfer error. */
++	/* The removal callback can follow the transfer error, by up to the 500 ms
++	 * the Windows event thread polls at. Wait at least a second. */
++	time_t deadline = time(NULL) + 2;
 +	mutex_lock(&client->device_event_mutex);
-+	if (client->recovery_disconnects == before && !(client->flags & FLAG_QUIT)) {
-+		cond_wait_timeout(&client->device_event_cond, &client->device_event_mutex, 500);
++	while (client->recovery_disconnects == before && time(NULL) < deadline && !(client->flags & FLAG_QUIT)) {
++		cond_wait_timeout(&client->device_event_cond, &client->device_event_mutex, 100);
 +	}
 +	int removed = client->recovery_disconnects != before && !(client->flags & FLAG_QUIT);
 +	mutex_unlock(&client->device_event_mutex);
@@ -72,7 +74,7 @@ index 9aaa215..0a1d321 100644
  int recovery_send_component_and_command(struct idevicerestore_client_t* client, plist_t build_identity, const char* component, const char* command)
  {
  	irecv_error_t recovery_error = IRECV_E_SUCCESS;
-@@ -430,9 +458,20 @@ int recovery_send_component_and_command(struct idevicerestore_client_t* client,
+@@ -430,9 +460,21 @@ int recovery_send_component_and_command(struct idevicerestore_client_t* client,
  		return -1;
  	}
  
@@ -86,7 +88,8 @@ index 9aaa215..0a1d321 100644
  	recovery_error = irecv_send_command(client->recovery->client, command);
  	if (recovery_error != IRECV_E_SUCCESS) {
  		logger(LL_ERROR, "Unable to execute %s\n", component);
-+		if (firmware && (recovery_error == IRECV_E_NO_DEVICE || recovery_error == IRECV_E_UNKNOWN_ERROR) &&
++		/* Windows, and libusb for an I/O error, report a reset as a USB status error. */
++		if (firmware && (recovery_error == IRECV_E_NO_DEVICE || recovery_error == IRECV_E_UNKNOWN_ERROR || recovery_error == IRECV_E_USB_STATUS) &&
 +		    recovery_firmware_disconnected(client, before)) {
 +			client->recovery->firmware_interrupted = 1;
 +		}

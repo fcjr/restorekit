@@ -150,8 +150,12 @@ pub enum Error {
     #[error("{0} isn't available for an iPhone or iPad yet; `restorekit restore` erases and restores it")]
     UntestedOnIos(&'static str),
 
-    /// USB dropped during a Mac firmware command. Only retry from fresh DFU.
-    #[error("{log_tail}\nThe Mac disconnected while loading firmware. Restart from DFU.")]
+    /// USB dropped during a Mac firmware command. Only retry from fresh DFU
+    /// ([`Error::needs_fresh_dfu`]).
+    #[error(
+        "the Mac dropped off USB during an iBoot firmware command, which may already have run; \
+         put the Mac back in DFU mode and restore again. Last output:\n{log_tail}"
+    )]
     FirmwareInterrupted { log_tail: String },
 
     #[error("restore failed (exit {status}); last output:\n{log_tail}")]
