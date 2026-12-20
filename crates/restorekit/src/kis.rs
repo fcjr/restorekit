@@ -256,6 +256,10 @@ fn get_info(info: &nusb::DeviceInfo) -> Result<Vec<u8>, String> {
 /// ([`read`]). A restore keeps it until it ends and leaves its Mac's identity
 /// in the file for others to read instead ([`hold`]), and libirecovery in a
 /// process opens only the KIS device its restore holds ([`install`]).
+///
+/// Any local user can write to the files (see [`crate::lock`]), so the
+/// identity in one is advice between restorekit processes, never proof of
+/// which Mac is behind the device.
 #[cfg(target_os = "macos")]
 pub(crate) mod claim {
     use std::fs::File;
@@ -272,14 +276,18 @@ pub(crate) mod claim {
     use crate::progress::{Event, ProgressFn};
     use crate::{Error, Result};
 
-    /// How long [`hold`] waits on a Debug USB device that another process is
-    /// reading, or that doesn't answer, before the restore fails.
-    const WAIT: Duration = Duration::from_secs(3);
+    /// How long [`hold`] waits for the Mac to show up on USB, and on a Debug
+    /// USB device that another process is reading or that doesn't answer.
+    /// Well past [`super::ARRIVAL_GRACE`], the time `deviceinterfaced` can take
+    /// to attach to a device that just arrived.
+    const WAIT: Duration = Duration::from_secs(10);
 
-    /// The Mac this process's restore holds: its location, the identity read
-    /// when it was claimed, the device's lock and the claim's.
+    /// The Mac this process's restore holds: its location, the registry entry
+    /// id of the arrival claimed, the identity read then, the device's lock
+    /// and the claim's.
     struct Held {
         location: u32,
+        registry: u64,
         serial: String,
         file: File,
         claim: File,
@@ -306,6 +314,10 @@ pub(crate) mod claim {
     /// file another process holds the device's lock with. `None` while that
     /// process reads the device, or before it clears a note left by a restore
     /// that died: a note counts only while a restore holds the claim it names.
+    ///
+    /// A restorekit from before claims leaves a note but takes no claim. Its
+    /// note counts while another process holds the restore lock of the Mac it
+    /// names, which every restorekit that leaves notes takes first.
     fn note(location: u32, mut file: File) -> Option<String> {
         let mut read = || {
             let mut note = String::new();
@@ -314,7 +326,12 @@ pub(crate) mod claim {
             Some(note)
         };
         let note = read()?;
-        lock::held(&claim_name(location, ecid_of(&note)?))?;
+        let ecid = ecid_of(&note)?;
+        if lock::held(&claim_name(location, ecid)).is_none()
+            && crate::restore::ensure_free(ecid).is_ok()
+        {
+            return None;
+        }
         // A restore writes its note before taking the claim and clears it after
         // letting go, so while the claim is held the note doesn't change. The
         // first read may have caught it half written.
@@ -346,16 +363,28 @@ pub(crate) mod claim {
         }
     }
 
+    /// What the device at `location`, on the arrival with registry entry id
+    /// `registry`, answers without a request when this process's restore holds
+    /// it: libirecovery here may be mid-transfer with it. The arrival claimed
+    /// answers with the identity read then. A later one is the same Mac come
+    /// back up in iBoot or the restore OS, with no DFU identity to give.
+    fn own_read(location: u32, registry: u64) -> Option<Read> {
+        let held = HELD.lock().unwrap();
+        let held = held.as_ref().filter(|held| held.location == location)?;
+        Some(if held.registry == registry {
+            Read::Serial(held.serial.clone())
+        } else {
+            Read::Failed
+        })
+    }
+
     /// Ask the device behind `info` for its identity under its lock. The Mac
-    /// this process's restore holds answers with the identity read when it was
-    /// claimed, since libirecovery here may be mid-transfer with it; one that
+    /// this process's restore holds answers as [`own_read`] says; one that
     /// another process holds, with what that process left in the lock file.
     pub(crate) fn read(info: &nusb::DeviceInfo) -> Read {
         let location = info.location_id();
-        if let Some(held) = HELD.lock().unwrap().as_ref() {
-            if held.location == location {
-                return Read::Serial(held.serial.clone());
-            }
+        if let Some(read) = own_read(location, info.registry_entry_id()) {
+            return read;
         }
         match exclusive(location, || super::ask(info)) {
             Ok(Access::Done(read)) => read,
@@ -396,12 +425,17 @@ pub(crate) mod claim {
 
     /// Take the Mac with `ecid` for this process's restore if it's in DFU over
     /// Debug USB, until the claim drops. `None` when the Mac is on USB some
-    /// other way, or when every Debug USB device answered and none is it.
-    /// Fails when another restore holds the Mac, or when a Debug USB device
-    /// that may be it stays busy or doesn't answer.
+    /// other way, or when it hasn't shown up by its ECID anywhere on USB
+    /// within [`WAIT`] though every Debug USB device answered: libirecovery
+    /// here then opens no KIS device. Fails when another restore holds the
+    /// Mac, or when a Debug USB device that may be it stays busy or doesn't
+    /// answer.
     pub(crate) fn hold(ecid: u64, progress: ProgressFn) -> Result<Option<Claim>> {
         install();
         let deadline = Instant::now() + WAIT;
+        // Debug USB devices that are another Mac or not in DFU, by registry
+        // entry id. A Mac comes up in DFU as a new arrival, so neither changes.
+        let mut answered = std::collections::HashSet::new();
         loop {
             let (kis, other): (Vec<_>, Vec<_>) = nusb::list_devices()
                 .wait()
@@ -416,6 +450,9 @@ pub(crate) mod claim {
             }
             let mut unanswered = None;
             for info in &kis {
+                if answered.contains(&info.registry_entry_id()) {
+                    continue;
+                }
                 let location = info.location_id();
                 let lock = lock::try_take(&name(location)).map_err(|e| {
                     Error::Usb(format!("Debug USB device at {location:#010x}: {e}"))
@@ -431,7 +468,9 @@ pub(crate) mod claim {
                             Some(note) if ecid_of(&note) == Some(ecid) => {
                                 return Err(Error::RestoreInProgress(ecid))
                             }
-                            Some(_) => {}
+                            Some(_) => {
+                                answered.insert(info.registry_entry_id());
+                            }
                         }
                         continue;
                     }
@@ -453,6 +492,7 @@ pub(crate) mod claim {
                         });
                         *HELD.lock().unwrap() = Some(Held {
                             location,
+                            registry: info.registry_entry_id(),
                             serial,
                             file,
                             claim,
@@ -462,14 +502,17 @@ pub(crate) mod claim {
                     Ok(Read::Failed) => {
                         unanswered = Some((location, "its DFU info carries no identity".into()))
                     }
-                    Ok(_) => {}
+                    Ok(_) => {
+                        answered.insert(info.registry_entry_id());
+                    }
                     Err(e) => unanswered = Some((location, e)),
                 }
             }
-            let Some((location, why)) = unanswered else {
-                return Ok(None);
-            };
             if Instant::now() >= deadline {
+                // Every Debug USB device answered, and none is the Mac.
+                let Some((location, why)) = unanswered else {
+                    return Ok(None);
+                };
                 return Err(Error::Usb(format!(
                     "can't tell whether the Debug USB device at {location:#010x} is the Mac with ECID {ecid:#x}: {why}"
                 )));
@@ -511,13 +554,18 @@ pub(crate) mod claim {
             assert_eq!(note(location, other).as_deref(), Some(SERIAL));
             *HELD.lock().unwrap() = Some(Held {
                 location,
+                registry: 1,
                 serial: SERIAL.into(),
                 file,
                 claim,
             });
             assert_eq!((excluded(location), excluded(location + 1)), (0, 1));
+            assert_eq!(own_read(location, 1), Some(Read::Serial(SERIAL.into())));
+            assert_eq!(own_read(location, 2), Some(Read::Failed));
+            assert_eq!(own_read(location + 1, 1), None);
             drop(Claim(()));
             assert_eq!(excluded(location), 1);
+            assert_eq!(own_read(location, 1), None);
             assert!(lock::held(&claim_name(location, ECID)).is_none());
             assert!(matches!(
                 lock::try_take(&name(location)).unwrap(),
@@ -541,6 +589,34 @@ pub(crate) mod claim {
                 panic!("the lock is taken");
             };
             assert_eq!(note(location, other), None);
+            remove(location);
+        }
+
+        /// A restorekit from before claims takes the restore lock, then the
+        /// device's, and leaves its note without a claim.
+        #[test]
+        fn a_note_from_before_claims_counts_while_its_restore_runs() {
+            const OLD: &str = "CPID:8103 BDID:0C ECID:000C60A8DEAD0001";
+            let restore = "restore-000c60a8dead0001";
+            let location = 0xffc0_0000 | (std::process::id() & 0xffff);
+            std::fs::write(path(&name(location)), OLD).unwrap();
+            let Lock::Taken(_holder) = lock::try_take(&name(location)).unwrap() else {
+                panic!("the lock is free");
+            };
+            let note_now = || {
+                let Lock::Held(other) = lock::try_take(&name(location)).unwrap() else {
+                    panic!("the lock is taken");
+                };
+                note(location, other)
+            };
+            assert_eq!(note_now(), None);
+            let Lock::Taken(restoring) = lock::take(restore).unwrap() else {
+                panic!("the restore lock is free");
+            };
+            assert_eq!(note_now().as_deref(), Some(OLD));
+            drop(restoring);
+            assert_eq!(note_now(), None);
+            let _ = std::fs::remove_file(path(restore));
             remove(location);
         }
 

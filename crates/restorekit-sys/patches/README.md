@@ -173,8 +173,8 @@ compiles the patched copy.
   with "Unable to discover device mode". `irecv_set_kis_filter()` takes a
   callback asked with each KIS device's IOKit `locationID` before it is opened;
   one it turns down is passed over unopened. restorekit's turns down every
-  Mac but the one this process is restoring, or, with no such Mac, the ones
-  other processes' restores hold (`restorekit::kis::claim`).
+  Mac but the one this process's restore holds, and with no such Mac, every
+  one (`restorekit::kis::claim`).
 - `0008-retry-kis-get-info-on-macos.patch` — even on separate devices, a
   busy `deviceinterfaced` can refuse a KIS identity read. Losing that read
   during discovery suppresses the device-add event. The daemon returns

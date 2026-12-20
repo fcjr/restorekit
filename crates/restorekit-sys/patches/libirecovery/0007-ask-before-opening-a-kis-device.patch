@@ -6,7 +6,7 @@
  IRECV_API void irecv_set_debug_level(int level);
 +/* Asked before a KIS (Apple Debug USB) device is opened or probed, with its USB
 + * location (its IOKit locationID): a nonzero answer passes over the device
-+ * unopened, so a process can keep off a Mac another process is restoring.
++ * unopened, so a process can keep off every Mac but the one it restores.
 + * Called from the device event thread too. NULL clears it. Returns
 + * IRECV_E_UNSUPPORTED where KIS devices aren't found through IOKit. */
 +typedef int (*irecv_kis_filter_t)(uint32_t location);
