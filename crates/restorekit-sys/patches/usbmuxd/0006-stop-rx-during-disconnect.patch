@@ -1,13 +1,30 @@
+diff --git a/src/usb.c b/src/usb.c
+index 484f37a..7ccaa1c 100644
 --- a/src/usb.c
 +++ b/src/usb.c
-@@ -89,2 +89,5 @@
+@@ -100,6 +100,9 @@ static void usb_disconnect(struct usb_device *dev)
+ 		return;
+ 	}
  
 +	// A read can still complete successfully while cancellations drain.
 +	dev->alive = 0;
 +
  	// kill the rx xfer and tx xfers and try to make sure the callbacks
-@@ -209,3 +212,3 @@
+ 	// get called before we free the device
+ 	FOREACH(struct libusb_transfer *xfer, &dev->rx_xfers) {
+@@ -227,12 +230,14 @@ static void rx_callback(struct libusb_transfer *xfer)
+ {
+ 	struct usb_device *dev = xfer->user_data;
  	usbmuxd_log(LL_SPEW, "RX callback dev %d-%d len %d status %d", dev->bus, dev->address, xfer->actual_length, xfer->status);
 -	if(xfer->status == LIBUSB_TRANSFER_COMPLETED) {
 +	if(dev->alive && xfer->status == LIBUSB_TRANSFER_COMPLETED) {
  		device_data_input(dev, xfer->buffer, xfer->actual_length);
+ 		int res = libusb_submit_transfer(xfer);
+ 		if (res == 0)
+ 			return;
+ 		usbmuxd_log(LL_ERROR, "Failed to resubmit RX transfer to device %d-%d: %s", dev->bus, dev->address, libusb_error_name(res));
++	} else if(xfer->status == LIBUSB_TRANSFER_COMPLETED) {
++		usbmuxd_log(LL_DEBUG, "Retiring completed RX during disconnect for device %d-%d", dev->bus, dev->address);
+ 	} else {
+ 		switch(xfer->status) {
+ 			case LIBUSB_TRANSFER_COMPLETED: //shut up compiler
