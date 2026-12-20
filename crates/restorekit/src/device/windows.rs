@@ -136,6 +136,14 @@ pub(super) fn version() -> u64 {
     reads().version
 }
 
+/// Drop every read when the embedded server stops. It skips usb_shutdown,
+/// so the devices it had open never report closing.
+pub(crate) fn forget_serials() {
+    let mut reads = reads();
+    reads.open.clear();
+    reads.version += 1;
+}
+
 extern "C" fn begin(node: u32) -> u64 {
     last_arrival(node).map_or(0, |arrived| reads().begin(node, arrived))
 }
