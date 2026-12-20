@@ -1,3 +1,4 @@
+use std::ffi::c_ulong;
 use std::sync::Mutex;
 
 pub(crate) fn arrival(info: &nusb::DeviceInfo) -> Option<(u32, u64)> {
@@ -42,6 +43,23 @@ fn last_arrival(dev: u32) -> Option<u64> {
             .then(|| u64::from_le_bytes(buf))
             .filter(|time| *time != 0)
     }
+}
+
+/// True if `node` is a restore-mode Mac. libusb's session data should name
+/// its composite node, but nothing on the C side checks that.
+fn is_restore_node(node: u32) -> bool {
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+        CM_Get_Device_IDW, CR_SUCCESS, MAX_DEVICE_ID_LEN,
+    };
+
+    let mut id = [0u16; MAX_DEVICE_ID_LEN as usize + 1];
+    if unsafe { CM_Get_Device_IDW(node, id.as_mut_ptr(), id.len() as u32, 0) } != CR_SUCCESS {
+        return false;
+    }
+    let len = id.iter().position(|&c| c == 0).unwrap_or(id.len());
+    String::from_utf16_lossy(&id[..len])
+        .to_ascii_uppercase()
+        .contains("VID_05AC&PID_12AC")
 }
 
 // One outstanding read per composite node. A token belongs to one open,
@@ -90,6 +108,10 @@ impl Reads {
             }
         }
         self.open.swap_remove(index);
+    }
+
+    fn node(&self, token: u64) -> Option<u32> {
+        Some(self.open.iter().find(|read| read.token == token)?.node)
     }
 
     fn serial(&self, node: u32, arrived: u64) -> Option<&str> {
@@ -144,7 +166,10 @@ pub(crate) fn forget_serials() {
     reads.version += 1;
 }
 
-extern "C" fn begin(node: u32) -> u64 {
+extern "C" fn begin(node: c_ulong) -> u64 {
+    if !is_restore_node(node) {
+        return 0;
+    }
     last_arrival(node).map_or(0, |arrived| reads().begin(node, arrived))
 }
 
@@ -153,7 +178,11 @@ unsafe extern "C" fn report(token: u64, data: *const u8, len: i32) {
     // A null pointer closes this particular open, including a failed open.
     let data = (!data.is_null() && (2..=255).contains(&len))
         .then(|| unsafe { std::slice::from_raw_parts(data, len as usize) });
-    reads().report(token, data, last_arrival);
+    // Ask PnP outside the lock.
+    let current = data
+        .and_then(|_| reads().node(token))
+        .and_then(last_arrival);
+    reads().report(token, data, |_| current);
 }
 
 pub(crate) fn observe_serials() {
@@ -162,8 +191,9 @@ pub(crate) fn observe_serials() {
 }
 
 pub(super) fn serial(info: &nusb::DeviceInfo) -> Option<String> {
+    let here = arrival(info);
     let reads = reads();
-    let observed = arrival(info).and_then(|(node, arrived)| reads.serial(node, arrived));
+    let observed = here.and_then(|(node, arrived)| reads.serial(node, arrived));
     reconcile(info.serial_number(), observed)
 }
 

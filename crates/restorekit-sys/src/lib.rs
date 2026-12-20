@@ -436,7 +436,7 @@ extern "C" {
     /// A null descriptor retires the token returned before opening the device.
     #[cfg(windows)]
     pub fn restorekit_usbmuxd_observe_serials(
-        begin: extern "C" fn(u32) -> u64,
+        begin: extern "C" fn(std::ffi::c_ulong) -> u64,
         report: unsafe extern "C" fn(u64, *const u8, c_int),
     );
     fn restorekit_usbmuxd_start(socket_path: *const c_char) -> c_int;
