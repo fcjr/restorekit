@@ -462,6 +462,10 @@ fn completion_message(device: &Device, mode: Mode, after: PostRestoreAction) -> 
             "Key obliterated. The {} is wiped with no OS — run `restorekit restore` to reinstall.",
             device.kind()
         ),
+        (true, Mode::Erase) if after == PostRestoreAction::Shutdown => {
+            "bridgeOS restore complete. The Mac is shutting down. Reinstall macOS via internet recovery (hold Cmd-R at boot)."
+                .into()
+        }
         (true, Mode::Erase) => {
             "bridgeOS restore complete. Reinstall macOS via internet recovery (hold Cmd-R at boot)."
                 .into()

@@ -93,9 +93,6 @@ sudo restorekit restore --ecid 0xc60a812345678
 # skip the confirmation prompt (handy for scripts)
 sudo restorekit restore --yes
 
-# shut the mac down when the restore finishes
-sudo restorekit restore --shutdown
-
 # reinstall firmware without erasing user data
 sudo restorekit revive
 
