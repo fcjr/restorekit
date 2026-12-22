@@ -3,6 +3,21 @@ use std::path::PathBuf;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error("T2 image deployment requires a macOS host with Apple Software Restore")]
+    T2RequiresMacOS,
+
+    #[error("bridgeOS restored, macOS installation incomplete. Check the disk before restarting. To retry the restore, put the Mac back in DFU mode. {0}")]
+    T2Deployment(#[source] Box<Error>),
+
+    #[error("macOS installation verified. Eject the disk before restarting the Mac. {0}")]
+    T2Eject(#[source] Box<Error>),
+
+    #[error("T2 macOS restore failed: {0}")]
+    T2(String),
+
+    #[error("Target Disk Mode requires an erase restore of an Intel Mac with a T2 chip")]
+    TargetDiskModeRequiresT2,
+
     #[error("no device ready to restore found: a Mac in DFU mode, or an iPhone or iPad in DFU or recovery mode")]
     NoDeviceFound,
 

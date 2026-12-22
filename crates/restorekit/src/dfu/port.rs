@@ -29,6 +29,7 @@ extern "C" {
     fn IOIteratorNext(iter: IoObject) -> IoObject;
     fn IOObjectRelease(obj: IoObject) -> i32;
     fn IORegistryGetRootEntry(port: u32) -> IoObject;
+    fn IORegistryEntryGetRegistryEntryID(entry: IoObject, id: *mut u64) -> i32;
     fn IORegistryEntryCreateCFProperty(
         entry: IoObject,
         key: CfTypeRef,
@@ -307,6 +308,26 @@ pub(crate) fn dfu_rid_for(dev: &crate::device::Device) -> Option<i32> {
         .iter()
         .find(|p| p.base == base && p.dfu)
         .map(|p| p.rid)
+}
+
+/// Direct Thunderbolt Target Disk Mode has no USB device to match. Trace
+/// the selected TDM service to the host controller. Only the root router
+/// (route zero) is safe to control over the host's USB-C port.
+pub(crate) fn thunderbolt_tdm_rid(entry_id: u64) -> Option<i32> {
+    let mut rid = None;
+    unsafe {
+        for_each_service("AppleTDMType00", |service| {
+            let mut id = 0;
+            if IORegistryEntryGetRegistryEntryID(service, &mut id) == 0
+                && id == entry_id
+                && search_string(service, "Service Key").as_deref() == Some("targetdm")
+                && search_u32(service, "Route String") == Some(0)
+            {
+                rid = search_u32(service, "rid").and_then(|n| i32::try_from(n).ok());
+            }
+        });
+    }
+    rid.filter(|id| host_ports().iter().any(|p| p.dfu && p.rid == *id))
 }
 
 /// Physical location of the host's DFU-capable port, e.g. "left-back".

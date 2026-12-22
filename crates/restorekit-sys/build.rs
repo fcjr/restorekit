@@ -861,7 +861,12 @@ fn emit_link_directives(prefix: &Path) {
     // System libraries and frameworks.
     let target_os = env::var("CARGO_CFG_TARGET_OS");
     if target_os.as_deref() == Ok("macos") {
-        for fw in ["CoreFoundation", "IOKit", "Security"] {
+        println!("cargo:rerun-if-changed=src/personalization.m");
+        cc::Build::new()
+            .file("src/personalization.m")
+            .flag("-fblocks")
+            .compile("personalization");
+        for fw in ["CoreFoundation", "IOKit", "Security", "Foundation"] {
             println!("cargo:rustc-link-lib=framework={fw}");
         }
     } else if target_os.as_deref() == Ok("windows") {

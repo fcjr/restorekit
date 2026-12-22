@@ -1,13 +1,13 @@
 # restorekit
 
-**Wipe, revive, and restore T2 and Apple Silicon macs (plus iPhones and iPads) from macOS, linux, or windows. No apple tools required.**
+**Wipe, revive, and restore T2 and Apple Silicon macs (plus iPhones and iPads) from macOS, linux, or windows. No Apple tools required for firmware restores.**
 
 [![CI](https://github.com/fcjr/restorekit/actions/workflows/ci.yml/badge.svg)](https://github.com/fcjr/restorekit/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/restorekit-cli.svg)](https://crates.io/crates/restorekit-cli)
 [![docs.rs](https://img.shields.io/docsrs/restorekit)](https://docs.rs/restorekit)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-`restorekit` is a standalone desktop app, CLI, and rust library for restoring T2 and Apple Silicon macs over USB from macOS, linux, or windows. Everything runs on a self-contained cross-platform stack built with rust, [libirecovery](https://github.com/libimobiledevice/libirecovery), and [idevicerestore](https://github.com/libimobiledevice/idevicerestore), so you don't need Apple Configurator, iTunes, Finder, or a second mac.
+`restorekit` is a standalone desktop app, CLI, and rust library for restoring T2 and Apple Silicon macs over USB from macOS, linux, or windows. Firmware restores run on a self-contained cross-platform stack built with rust, [libirecovery](https://github.com/libimobiledevice/libirecovery), and [idevicerestore](https://github.com/libimobiledevice/idevicerestore), so you don't need Apple Configurator, iTunes, Finder, or a second mac.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="apps/landing/src/assets/app-restore-dark.png">
@@ -84,7 +84,7 @@ On windows, run `restorekit setup-driver` once if the device doesn't already hav
 Then run:
 
 ```sh
-# wipe and reinstall the latest signed macOS
+# on Apple silicon, wipe and reinstall the latest signed macOS
 sudo restorekit restore
 
 # pick one of several connected macs by ECID
@@ -110,7 +110,28 @@ sudo restorekit reboot
 restorekit -h
 ```
 
-Follow the instructions and bam! restorekit detects the mac, downloads the right firmware, and restores it to factory settings.
+On an Intel Mac with a T2 chip, the default `restore` erases the Mac and reinstalls bridgeOS. [Install macOS separately](https://support.apple.com/en-us/108900) or supply a prepared image on a macOS host.
+
+To install macOS, connect a T2 Mac in DFU mode with a SuperSpeed USB or Thunderbolt cable and get its ECID from `restorekit list`. This command **erases the selected Mac**.
+
+```sh
+sudo restorekit restore --ecid "$T2_ECID" --macos-image /path/to/Mac.sparsebundle
+```
+
+Use a trusted GUID disk image with a single APFS System/Data volume group, FileVault off, one sealed system snapshot, Preboot and Recovery. **This copies accounts and files too.**
+
+To prepare an image, use Apple Software Restore (ASR) to replicate a compatible Mac's System volume into a new APFS sparse bundle. Pass the boot snapshot UUID to `asr restore --toSnapshot`. To check an image without erasing a Mac, run
+
+```sh
+cargo build -p restorekit --example inspect_t2_image
+sudo target/debug/examples/inspect_t2_image /path/to/Mac.sparsebundle
+```
+
+Allow the host disk access and a connection to Apple for signing. RestoreKit checks the image before erasing the Mac, matches the blank disk by ECID in Target Disk Mode and restores the image with ASR. It checks the boot files, personalization and sealed snapshot before ejecting the disk.
+
+Keep the cable connected. If RestoreKit can still identify the ejected Mac on a direct USB or Thunderbolt connection or a supported dongle, it requests a restart. Otherwise restart the Mac when prompted. Check startup on the Mac.
+
+For disk work without installing macOS, use `sudo restorekit restore --ecid "$T2_ECID" --target-disk-mode`. This requests Target Disk Mode after the erase. Check that the expected disk appears before using it.
 
 Most commands accept `--json` for scripting and automation. You can also pass `--os-version` or `--ipsw` to pin an OS version or restore offline.
 

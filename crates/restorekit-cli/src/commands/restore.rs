@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use indicatif::{ProgressBar, ProgressStyle};
 use restorekit::progress::Event;
 use restorekit::restore::{Mode, PostRestoreAction};
-use restorekit::{firmware, restore, Device, Error, Result};
+use restorekit::{firmware, restore, t2, Device, Error, Result};
 
 use super::{download::firmware_identifier, render};
 
@@ -46,6 +46,11 @@ impl PhaseTimer {
             }
             Event::RestoreStep { name, .. } => self.step = Some(name.clone()),
             Event::DeviceOperation { name, .. } => self.operation = Some(name.clone()),
+            Event::T2Deployment { stage } => {
+                self.streaming = false;
+                self.operation = None;
+                self.step = Some(deployment_message(*stage).to_owned());
+            }
             _ => return,
         }
         let phase = if self.streaming {
@@ -127,6 +132,7 @@ fn fmt_dur(d: Duration) -> String {
 
 pub struct Opts {
     pub mode: Mode,
+    pub macos_image: Option<PathBuf>,
     pub ipsw: Option<PathBuf>,
     pub os_version: Option<String>,
     pub identifier: Option<String>,
@@ -144,6 +150,10 @@ pub struct Opts {
 /// host can, or an iPhone or iPad in DFU or recovery), then resolve → download
 /// → restore it.
 pub fn run(opts: Opts) -> Result<()> {
+    if opts.macos_image.is_some() {
+        t2::preflight()?;
+    }
+    opts.after.check(opts.mode, opts.ecid.unwrap_or_default())?;
     restorekit::restore::preflight()?;
     // A device another restore is working on is left alone: putting it into
     // DFU or recovery mode again would break that restore.
@@ -156,17 +166,28 @@ pub fn run(opts: Opts) -> Result<()> {
         .as_deref()
         .map(super::recovery::load_supervisor)
         .transpose()?;
-    let mut device = super::dfu::restore_target(
-        opts.json,
-        Duration::from_secs(120),
-        opts.dongle.clone(),
-        opts.ecid,
-    )?;
+    let mut device = if opts.after == PostRestoreAction::TargetDiskMode {
+        // Never trigger DFU on another device while looking for this T2.
+        let target = restorekit::device::find(restorekit::Target::Ecid(
+            opts.ecid.ok_or(Error::MissingEcid)?,
+        ))?;
+        if !target.is_t2() || !target.in_dfu() || target.ecid != opts.ecid {
+            return Err(Error::TargetDiskModeRequiresT2);
+        }
+        target
+    } else {
+        super::dfu::restore_target(
+            opts.json,
+            Duration::from_secs(120),
+            opts.dongle.clone(),
+            opts.ecid,
+        )?
+    };
     let ecid = device.ecid.ok_or(Error::MissingEcid)?;
     restore::ensure_free(ecid)?;
     check_mode(&device, opts.mode)?;
     let ipsw = fetch_firmware(&device, &opts)?;
-    if !confirm(&device, opts.mode, opts.yes, opts.json)? {
+    if !confirm(&device, &opts)? {
         say(opts.json, "Aborted.");
         return Ok(());
     }
@@ -262,30 +283,46 @@ fn restore_device(device: &Device, ecid: u64, ipsw_path: &Path, opts: Opts) -> R
     let mut wipe: Option<(String, String)> = None;
     let mut checkpoints: Option<(Vec<String>, Vec<String>)> = None;
     let mut timer = PhaseTimer::new();
-    let result = restore::restore(
-        ipsw_path,
-        ecid,
-        Some(&cache),
-        mode,
-        opts.after,
-        opts.verbose,
-        &mut |event| {
-            timer.event(&event);
-            match &event {
-                Event::Obliteration { status, detail } => {
-                    let strong = status == "confirmed" || status == "failed";
-                    if wipe.is_none() || strong {
-                        wipe = Some((status.clone(), detail.clone()));
-                    }
+    let mut emit = |event| {
+        timer.event(&event);
+        match &event {
+            Event::Obliteration { status, detail } => {
+                let strong = status == "confirmed" || status == "failed";
+                if wipe.is_none() || strong {
+                    wipe = Some((status.clone(), detail.clone()));
                 }
-                Event::Checkpoints { json, raw } => {
-                    checkpoints = Some((json.clone(), raw.clone()));
-                }
-                _ => {}
             }
-            restore_render(&bar, event, json);
-        },
-    );
+            Event::Checkpoints { json, raw } => {
+                checkpoints = Some((json.clone(), raw.clone()));
+            }
+            _ => {}
+        }
+        restore_render(&bar, event, json);
+    };
+    let mut deployed = None;
+    let result = if let Some(image) = opts.macos_image.as_deref() {
+        let request = t2::Request {
+            ecid,
+            ipsw: ipsw_path,
+            image,
+            cache_dir: Some(&cache),
+            verbose: opts.verbose,
+        };
+        t2::restore(request, &mut emit).map(|outcome| {
+            deployed = Some(outcome.boot);
+            outcome.wipe
+        })
+    } else {
+        restore::restore(
+            ipsw_path,
+            ecid,
+            Some(&cache),
+            mode,
+            opts.after,
+            opts.verbose,
+            &mut emit,
+        )
+    };
     timer.finish();
     bar.finish_and_clear();
     // Show where the wall-clock went, whether the restore succeeded or not.
@@ -332,14 +369,26 @@ fn restore_device(device: &Device, ecid: u64, ipsw_path: &Path, opts: Opts) -> R
                     log_tail: "device reported the encryption-key wipe FAILED".into(),
                 });
             }
-            say(json, &completion_message(device, mode, opts.after));
+            match deployed {
+                Some(t2::Boot::Manual) => say(
+                    json,
+                    "macOS installed and disk ejected. Restart the Mac to boot it.",
+                ),
+                Some(t2::Boot::Requested) => say(
+                    json,
+                    "macOS installed and restart requested. Check the Mac for startup.",
+                ),
+                None => say(json, &completion_message(device, mode, opts.after)),
+            }
             Ok(())
         }
         Err(e) => {
             record_restore_history(device, mode, wipe.as_ref(), checkpoints.as_ref(), false);
             // If the key was destroyed before the restore failed, the data is
             // already unrecoverable; the machine just needs a re-restore for an OS.
-            if wipe.as_ref().map(|(s, _)| s.as_str()) == Some("confirmed") {
+            if opts.macos_image.is_none()
+                && wipe.as_ref().map(|(s, _)| s.as_str()) == Some("confirmed")
+            {
                 say(
                     json,
                     "The encryption key was destroyed before the restore failed, so the \
@@ -458,6 +507,8 @@ fn report_wipe(json: bool, verbose: bool, failed: bool, wipe: Option<&(String, S
 /// separately; a revive preserves the data; any other erase restores fully.
 fn completion_message(device: &Device, mode: Mode, after: PostRestoreAction) -> String {
     match (device.is_t2(), mode) {
+        (true, Mode::Erase) if after == PostRestoreAction::TargetDiskMode =>
+            "bridgeOS restore complete. Target Disk Mode requested. Check for the internal disk before installing macOS.".into(),
         (_, Mode::Obliterate) => format!(
             "Key obliterated. The {} is wiped with no OS — run `restorekit restore` to reinstall.",
             device.kind()
@@ -493,7 +544,14 @@ fn say(json: bool, msg: &str) {
     }
 }
 
-fn confirm(device: &Device, mode: Mode, yes: bool, json: bool) -> Result<bool> {
+fn confirm(device: &Device, opts: &Opts) -> Result<bool> {
+    let Opts {
+        mode,
+        yes,
+        json,
+        after,
+        ..
+    } = *opts;
     if mode == Mode::Revive || yes {
         return Ok(true);
     }
@@ -521,6 +579,11 @@ fn confirm(device: &Device, mode: Mode, yes: bool, json: bool) -> Result<bool> {
         println!(
             "  be left wiped and unbootable; run `restorekit restore` afterward to make it usable."
         );
+    } else if let Some(image) = &opts.macos_image {
+        println!(
+            "  Restore bridgeOS, then copy macOS, accounts and files from {}.",
+            image.display()
+        );
     } else if device.is_t2() {
         // A T2 erase restore only reinstalls bridgeOS — unlike Apple Silicon, it
         // does not put macOS back. Make that explicit so the user isn't left with
@@ -528,9 +591,13 @@ fn confirm(device: &Device, mode: Mode, yes: bool, json: bool) -> Result<bool> {
         println!(
             "  This T2 Mac will be wiped and restored to bridgeOS only — macOS is NOT reinstalled."
         );
-        println!(
-            "  Afterward you must reinstall macOS via internet recovery (hold Cmd-R at boot)."
-        );
+        if after == PostRestoreAction::TargetDiskMode {
+            println!("  The host will request Target Disk Mode after the erase.");
+        } else {
+            println!(
+                "  Afterward you must reinstall macOS via internet recovery (hold Cmd-R at boot)."
+            );
+        }
         println!("  To update bridgeOS without erasing, run `restorekit revive` instead.");
     }
     print!("  Type ERASE to continue: ");
@@ -538,6 +605,21 @@ fn confirm(device: &Device, mode: Mode, yes: bool, json: bool) -> Result<bool> {
     let mut input = String::new();
     std::io::stdin().read_line(&mut input)?;
     Ok(input.trim() == "ERASE")
+}
+
+fn deployment_message(stage: t2::Stage) -> &'static str {
+    use t2::Stage::*;
+    match stage {
+        InspectingImage => "Checking the macOS image",
+        RestoringFirmware => "Restoring bridgeOS",
+        WaitingForDisk => "Waiting for the erased Mac in Target Disk Mode",
+        PreparingDisk => "Preparing the T2 disk",
+        Replicating => "Installing macOS",
+        Verifying => "Checking the boot files, personalization and sealed snapshot",
+        Ejecting => "Ejecting the T2 disk",
+        ReadyToBoot => "Ready to boot",
+        BootRequested => "Restart requested",
+    }
 }
 
 fn restore_render(bar: &ProgressBar, event: Event, json: bool) {
@@ -563,6 +645,13 @@ fn restore_render(bar: &ProgressBar, event: Event, json: bool) {
                 )
             });
         }
+        Event::T2Deployment { stage } => {
+            let message = deployment_message(stage);
+            bar.set_position(0);
+            bar.set_message(message);
+            bar.suspend(|| println!("{message}"));
+        }
+        Event::T2Warning { message } => bar.suspend(|| eprintln!("Warning: {message}")),
         Event::Done => bar.set_position(100),
         _ => {}
     }

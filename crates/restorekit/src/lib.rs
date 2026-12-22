@@ -14,6 +14,7 @@
 //!   [`recovery`] takes a running iPhone or iPad into recovery mode instead.
 //! - [`firmware`] — resolve the correct IPSW for a model, download it resumably,
 //!   verify its checksum, and cache it.
+//! - [`t2`] — deploy a prepared macOS image after a T2 erase on macOS hosts.
 //! - [`restore`] — restore or revive the device via the statically-linked
 //!   `idevicerestore` engine, from DFU or recovery mode.
 //!
@@ -84,6 +85,7 @@ mod lock;
 pub mod progress;
 pub mod recovery;
 pub mod restore;
+pub mod t2;
 mod usb3_peer;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod usbmuxd;
