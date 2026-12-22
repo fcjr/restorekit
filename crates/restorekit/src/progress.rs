@@ -60,6 +60,14 @@ pub enum Event {
         level: i32,
         line: String,
     },
+    /// Host deployment follows the bridgeOS erase when a macOS image was supplied.
+    T2Deployment {
+        stage: crate::t2::Stage,
+    },
+    /// A recoverable deployment, cleanup or restart issue.
+    T2Warning {
+        message: String,
+    },
     /// Result of the encryption-key obliteration check after an erase restore.
     /// `status` is one of `confirmed`, `failed`, `unconfirmed`, `not_applicable`;
     /// `detail` carries the device log line that classified it, when any.

@@ -286,6 +286,17 @@ struct RestoreArgs {
     /// the restored system.
     #[arg(long)]
     shutdown: bool,
+    /// Ask a T2 Mac in DFU to enter Target Disk Mode after erasing it.
+    #[arg(long, requires = "ecid", conflicts_with_all = ["shutdown", "dongle"])]
+    target_disk_mode: bool,
+    /// Install a prepared macOS disk image on an erased T2 Mac (macOS hosts only).
+    #[arg(
+        long,
+        requires = "ecid",
+        conflicts_with_all = ["target_disk_mode", "shutdown", "dongle"],
+        value_name = "PATH"
+    )]
+    macos_image: Option<PathBuf>,
 }
 
 #[derive(clap::Args)]
@@ -333,6 +344,7 @@ impl FirmwareArgs {
     ) -> commands::restore::Opts {
         commands::restore::Opts {
             mode,
+            macos_image: None,
             ipsw: self.ipsw,
             os_version: self.os_version,
             identifier: self.identifier,
@@ -392,18 +404,25 @@ fn main() {
             os_version,
             ecid,
         } => commands::download::run(identifier, os_version, ecid, cli.cache_dir, cli.json),
-        Command::Restore(args) => commands::restore::run(args.firmware.into_opts(
-            restorekit::restore::Mode::Erase,
-            if args.shutdown {
+        Command::Restore(args) => {
+            let after = if args.target_disk_mode || args.macos_image.is_some() {
+                restorekit::PostRestoreAction::TargetDiskMode
+            } else if args.shutdown {
                 restorekit::PostRestoreAction::Shutdown
             } else {
                 restorekit::PostRestoreAction::Reboot
-            },
-            args.yes,
-            cli.cache_dir,
-            cli.json,
-            cli.verbose,
-        )),
+            };
+            let mut opts = args.firmware.into_opts(
+                restorekit::Mode::Erase,
+                after,
+                args.yes,
+                cli.cache_dir,
+                cli.json,
+                cli.verbose,
+            );
+            opts.macos_image = args.macos_image;
+            commands::restore::run(opts)
+        }
         Command::Revive(args) => commands::restore::run(args.firmware.into_opts(
             restorekit::restore::Mode::Revive,
             restorekit::PostRestoreAction::Reboot,
@@ -474,7 +493,54 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_ecid;
+    use super::{parse_ecid, Cli};
+    use clap::Parser;
+
+    #[test]
+    fn target_disk_mode_is_an_explicit_t2_erase_request() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(["restorekit"].into_iter().chain(args.iter().copied()))
+        };
+        assert!(parse(&["restore", "--ecid", "12", "--target-disk-mode"]).is_ok());
+        assert!(parse(&["restore", "--target-disk-mode"]).is_err());
+        assert!(parse(&["restore", "--ecid", "12", "--macos-image", "mac.dmg"]).is_ok());
+        assert!(parse(&["restore", "--macos-image", "mac.dmg"]).is_err());
+        assert!(parse(&[
+            "restore",
+            "--ecid",
+            "12",
+            "--target-disk-mode",
+            "--macos-image",
+            "mac.dmg"
+        ])
+        .is_err());
+        assert!(parse(&[
+            "restore",
+            "--ecid",
+            "12",
+            "--shutdown",
+            "--target-disk-mode"
+        ])
+        .is_err());
+        assert!(parse(&[
+            "restore",
+            "--ecid",
+            "12",
+            "--shutdown",
+            "--macos-image",
+            "mac.dmg"
+        ])
+        .is_err());
+        for args in [&["--target-disk-mode"][..], &["--macos-image", "mac.dmg"]] {
+            for op in ["revive", "obliterate"] {
+                assert!(parse(&[&[op, "--ecid", "12"][..], args].concat()).is_err());
+            }
+            assert!(
+                parse(&[&["restore", "--ecid", "12", "--dongle", "id"][..], args].concat())
+                    .is_err()
+            );
+        }
+    }
 
     #[test]
     fn parses_ecid_forms() {

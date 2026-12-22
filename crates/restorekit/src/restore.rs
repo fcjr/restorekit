@@ -106,6 +106,33 @@ pub enum PostRestoreAction {
     Reboot,
     /// Power off.
     Shutdown,
+    /// Ask bridgeOS to start a T2 Mac in Target Disk Mode after an erase.
+    /// Firmware completion doesn't establish that the disk has arrived.
+    TargetDiskMode,
+}
+
+impl PostRestoreAction {
+    /// Check support before a frontend changes the device's boot mode.
+    pub fn check(self, mode: Mode, ecid: u64) -> Result<()> {
+        self.flags(mode, ecid).map(|_| ())
+    }
+
+    fn flags(self, mode: Mode, ecid: u64) -> Result<i32> {
+        if self == Self::TargetDiskMode {
+            if mode != Mode::Erase {
+                return Err(Error::TargetDiskModeRequiresT2);
+            }
+            if ecid == 0 {
+                return Err(Error::MissingEcid);
+            }
+            return Ok(sys::FLAG_ERASE | sys::FLAG_T2_TARGET_DISK_MODE);
+        }
+        Ok(match mode {
+            Mode::Erase => sys::FLAG_ERASE,
+            Mode::Revive => 0,
+            Mode::Obliterate => sys::FLAG_ERASE | sys::FLAG_OBLITERATE_ONLY,
+        })
+    }
 }
 
 /// Accumulates obliteration signals seen in the restore log stream. Failure
@@ -203,9 +230,8 @@ fn lowercase_first(s: &str) -> String {
 
 static RESTORE_LOCK: Mutex<()> = Mutex::new(());
 
-/// The device this process is restoring, by ECID, and the lock that tells
-/// other processes so.
-static RESTORING: Mutex<Option<(u64, std::fs::File)>> = Mutex::new(None);
+/// The ECID using the native restore stack in this process.
+static RESTORING: Mutex<Option<u64>> = Mutex::new(None);
 
 fn restoring_lock(ecid: u64) -> String {
     format!("restore-{ecid:016x}")
@@ -216,7 +242,7 @@ fn restoring_lock(ecid: u64) -> String {
 /// find out before it downloads firmware, or puts the device into DFU or
 /// recovery mode, which would break the restore under way.
 pub fn ensure_free(ecid: u64) -> Result<()> {
-    let own = matches!(*RESTORING.lock().unwrap(), Some((own, _)) if own == ecid);
+    let own = *RESTORING.lock().unwrap() == Some(ecid);
     if !own && crate::lock::held(&restoring_lock(ecid)).is_some() {
         return Err(Error::RestoreInProgress(ecid));
     }
@@ -228,11 +254,11 @@ pub fn ensure_free(ecid: u64) -> Result<()> {
 struct Restoring;
 
 impl Restoring {
-    fn begin(ecid: u64) -> Result<Restoring> {
+    fn begin(ecid: u64) -> Result<(Restoring, std::fs::File)> {
         match crate::lock::take(&restoring_lock(ecid))? {
             crate::lock::Lock::Taken(file) => {
-                *RESTORING.lock().unwrap() = Some((ecid, file));
-                Ok(Restoring)
+                *RESTORING.lock().unwrap() = Some(ecid);
+                Ok((Restoring, file))
             }
             crate::lock::Lock::Held(_) => Err(Error::RestoreInProgress(ecid)),
         }
@@ -281,7 +307,7 @@ unsafe extern "C" fn progress_trampoline(step: i32, step_progress: f64, userdata
 /// dropped USB write/read mid-transfer). Non-transport failures never retry.
 /// A flaky USB-2 link can fully drop the device off the bus mid-ASR; each
 /// attempt restarts from device detection, so allow a few of them.
-const RESTORE_ATTEMPTS: u32 = 5;
+pub(crate) const RESTORE_ATTEMPTS: u32 = 5;
 
 /// Pause between attempts, giving the target time to settle back into a
 /// re-detectable state (recovery/DFU) after a failed restore. A full mid-ASR
@@ -477,6 +503,7 @@ pub fn restore(
         progress,
         RESTORE_ATTEMPTS,
     )
+    .map(|(wipe, _)| wipe)
 }
 
 /// [`restore`] without the retry: a failure is returned after one pass, for a
@@ -491,13 +518,13 @@ pub fn restore_attempt(
     verbose: bool,
     progress: ProgressFn,
 ) -> Result<Obliteration> {
-    run(ipsw, ecid, cache_dir, mode, after, verbose, progress, 1)
+    run(ipsw, ecid, cache_dir, mode, after, verbose, progress, 1).map(|(wipe, _)| wipe)
 }
 
 /// Hold the restore lock and what the platform needs around a restore, then
 /// make up to `attempts` passes.
 #[allow(clippy::too_many_arguments)]
-fn run(
+pub(crate) fn run(
     ipsw: &Path,
     ecid: u64,
     cache_dir: Option<&Path>,
@@ -506,9 +533,10 @@ fn run(
     verbose: bool,
     progress: ProgressFn,
     attempts: u32,
-) -> Result<Obliteration> {
+) -> Result<(Obliteration, std::fs::File)> {
+    after.check(mode, ecid)?;
     let _guard = RESTORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let _restoring = Restoring::begin(ecid)?;
+    let (_restoring, lock) = Restoring::begin(ecid)?;
     // Keep other restores on this host off a Mac in DFU over Debug USB, and
     // this one off theirs.
     #[cfg(target_os = "macos")]
@@ -548,7 +576,9 @@ fn run(
                 // The worker already emitted the Obliteration event (it fires on
                 // failure too); just close out the successful run.
                 progress(Event::Done);
-                return Ok(obliteration);
+                // T2 deployment keeps this ECID locked through disk eject without
+                // holding the process-wide native restore lock during ASR.
+                return Ok((obliteration, lock));
             }
             Err(e) if attempt < attempts && e.is_transient_restore_failure() => {
                 progress(Event::RestoreRetrying {
@@ -599,6 +629,7 @@ fn run_once(
     // threshold would drop it and every obliteration would read as unconfirmed
     // (fatal for `obliterate`). Echo to stderr stays gated on `verbose`, so
     // non-verbose runs still look quiet — they just capture more internally.
+    let flags = after.flags(mode, ecid)?;
     sys::install_log_capture(verbose);
     sys::set_log_level(if verbose {
         sys::LL_DEBUG
@@ -662,11 +693,6 @@ fn run_once(
                 #[allow(clippy::redundant_closure_call)]
                 let result = (|| {
                     sys::idevicerestore_set_ecid(client, ecid);
-                    let flags = match mode {
-                        Mode::Erase => sys::FLAG_ERASE,
-                        Mode::Revive => 0,
-                        Mode::Obliterate => sys::FLAG_ERASE | sys::FLAG_OBLITERATE_ONLY,
-                    };
                     sys::idevicerestore_set_flags(client, flags);
                     sys::idevicerestore_set_ipsw(client, ipsw_c.as_ptr());
                     if after == PostRestoreAction::Shutdown {
@@ -791,6 +817,33 @@ fn run_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_explicit_erase_may_request_target_disk_mode() {
+        use PostRestoreAction::{Reboot, Shutdown, TargetDiskMode};
+        for mode in [Mode::Revive, Mode::Obliterate] {
+            assert!(matches!(
+                TargetDiskMode.check(mode, 1),
+                Err(Error::TargetDiskModeRequiresT2)
+            ));
+        }
+        assert!(matches!(
+            TargetDiskMode.check(Mode::Erase, 0),
+            Err(Error::MissingEcid)
+        ));
+        assert_eq!(
+            TargetDiskMode.flags(Mode::Erase, 1).unwrap(),
+            sys::FLAG_ERASE | sys::FLAG_T2_TARGET_DISK_MODE
+        );
+        for action in [Reboot, Shutdown] {
+            assert_eq!(action.flags(Mode::Erase, 1).unwrap(), sys::FLAG_ERASE);
+            assert_eq!(action.flags(Mode::Revive, 1).unwrap(), 0);
+            assert_eq!(
+                action.flags(Mode::Obliterate, 1).unwrap(),
+                sys::FLAG_ERASE | sys::FLAG_OBLITERATE_ONLY
+            );
+        }
+    }
 
     #[test]
     fn step_names_have_fallback() {

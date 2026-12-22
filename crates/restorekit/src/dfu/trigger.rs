@@ -110,6 +110,10 @@ pub fn trigger_dfu(via: DfuVia, timeout: Duration, progress: ProgressFn) -> Resu
         DfuVia::Ecid(e) => Some(*e),
         _ => None,
     };
+    #[cfg(target_os = "macos")]
+    if want_ecid.is_none() {
+        crate::t2::ensure_disks_free()?;
+    }
     match resolve(via)? {
         Route::Dongle(d) => trigger_via_dongle(&d, want_ecid, timeout, progress),
         Route::Host(target) => trigger_via_host(&target, want_ecid, timeout, progress),
