@@ -97,6 +97,17 @@ impl std::fmt::Display for DeviceStatus {
     }
 }
 
+/// What the restore OS does once it has sent its final status.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PostRestoreAction {
+    /// Start the restored system, as the restore OS does unless told
+    /// otherwise.
+    #[default]
+    Reboot,
+    /// Power off.
+    Shutdown,
+}
+
 /// Accumulates obliteration signals seen in the restore log stream. Failure
 /// dominates success; the first line of each kind is kept as evidence.
 #[derive(Default)]
@@ -452,6 +463,7 @@ pub fn restore(
     ecid: u64,
     cache_dir: Option<&Path>,
     mode: Mode,
+    after: PostRestoreAction,
     verbose: bool,
     progress: ProgressFn,
 ) -> Result<Obliteration> {
@@ -460,6 +472,7 @@ pub fn restore(
         ecid,
         cache_dir,
         mode,
+        after,
         verbose,
         progress,
         RESTORE_ATTEMPTS,
@@ -474,19 +487,22 @@ pub fn restore_attempt(
     ecid: u64,
     cache_dir: Option<&Path>,
     mode: Mode,
+    after: PostRestoreAction,
     verbose: bool,
     progress: ProgressFn,
 ) -> Result<Obliteration> {
-    run(ipsw, ecid, cache_dir, mode, verbose, progress, 1)
+    run(ipsw, ecid, cache_dir, mode, after, verbose, progress, 1)
 }
 
 /// Hold the restore lock and what the platform needs around a restore, then
 /// make up to `attempts` passes.
+#[allow(clippy::too_many_arguments)]
 fn run(
     ipsw: &Path,
     ecid: u64,
     cache_dir: Option<&Path>,
     mode: Mode,
+    after: PostRestoreAction,
     verbose: bool,
     progress: ProgressFn,
     attempts: u32,
@@ -527,7 +543,7 @@ fn run(
 
     let mut attempt = 1;
     loop {
-        match run_once(ipsw, ecid, cache_dir, mode, verbose, progress) {
+        match run_once(ipsw, ecid, cache_dir, mode, after, verbose, progress) {
             Ok(obliteration) => {
                 // The worker already emitted the Obliteration event (it fires on
                 // failure too); just close out the successful run.
@@ -569,6 +585,7 @@ fn run_once(
     ecid: u64,
     cache_dir: Option<&Path>,
     mode: Mode,
+    after: PostRestoreAction,
     verbose: bool,
     progress: ProgressFn,
 ) -> Result<Obliteration> {
@@ -652,6 +669,9 @@ fn run_once(
                     };
                     sys::idevicerestore_set_flags(client, flags);
                     sys::idevicerestore_set_ipsw(client, ipsw_c.as_ptr());
+                    if after == PostRestoreAction::Shutdown {
+                        sys::idevicerestore_set_post_restore_action(client, c"Shutdown".as_ptr());
+                    }
                     if let Some(cache) = &cache_c {
                         sys::idevicerestore_set_cache_path(client, cache.as_ptr());
                     }

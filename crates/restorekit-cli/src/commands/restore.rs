@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use indicatif::{ProgressBar, ProgressStyle};
 use restorekit::progress::Event;
-use restorekit::restore::Mode;
+use restorekit::restore::{Mode, PostRestoreAction};
 use restorekit::{firmware, restore, Device, Error, Result};
 
 use super::{download::firmware_identifier, render};
@@ -133,6 +133,7 @@ pub struct Opts {
     pub ecid: Option<u64>,
     pub dongle: Option<String>,
     pub supervisor: Option<PathBuf>,
+    pub after: PostRestoreAction,
     pub yes: bool,
     pub cache_dir: Option<PathBuf>,
     pub json: bool,
@@ -266,6 +267,7 @@ fn restore_device(device: &Device, ecid: u64, ipsw_path: &Path, opts: Opts) -> R
         ecid,
         Some(&cache),
         mode,
+        opts.after,
         opts.verbose,
         &mut |event| {
             timer.event(&event);
@@ -301,7 +303,7 @@ fn restore_device(device: &Device, ecid: u64, ipsw_path: &Path, opts: Opts) -> R
         return match wipe_status {
             Some("confirmed") => {
                 record_restore_history(device, mode, wipe.as_ref(), checkpoints.as_ref(), true);
-                say(json, &completion_message(device, mode));
+                say(json, &completion_message(device, mode, opts.after));
                 Ok(())
             }
             _ => {
@@ -330,7 +332,7 @@ fn restore_device(device: &Device, ecid: u64, ipsw_path: &Path, opts: Opts) -> R
                     log_tail: "device reported the encryption-key wipe FAILED".into(),
                 });
             }
-            say(json, &completion_message(device, mode));
+            say(json, &completion_message(device, mode, opts.after));
             Ok(())
         }
         Err(e) => {
@@ -454,12 +456,16 @@ fn report_wipe(json: bool, verbose: bool, failed: bool, wipe: Option<&(String, S
 /// The closing status line, tailored to what the target will actually do next.
 /// A T2 erase restore reinstalls bridgeOS only, so macOS must be recovered
 /// separately; a revive preserves the data; any other erase restores fully.
-fn completion_message(device: &Device, mode: Mode) -> String {
+fn completion_message(device: &Device, mode: Mode, after: PostRestoreAction) -> String {
     match (device.is_t2(), mode) {
         (_, Mode::Obliterate) => format!(
             "Key obliterated. The {} is wiped with no OS — run `restorekit restore` to reinstall.",
             device.kind()
         ),
+        (true, Mode::Erase) if after == PostRestoreAction::Shutdown => {
+            "bridgeOS restore complete. The Mac is shutting down. Reinstall macOS via internet recovery (hold Cmd-R at boot)."
+                .into()
+        }
         (true, Mode::Erase) => {
             "bridgeOS restore complete. Reinstall macOS via internet recovery (hold Cmd-R at boot)."
                 .into()
@@ -470,6 +476,10 @@ fn completion_message(device: &Device, mode: Mode) -> String {
         }
         (false, Mode::Revive) => format!(
             "Revive complete. Your data is preserved; the {} should boot normally.",
+            device.kind()
+        ),
+        _ if after == PostRestoreAction::Shutdown => format!(
+            "Restore complete. The {} is shutting down.",
             device.kind()
         ),
         _ => "Restore complete. The target should boot to Setup Assistant.".into(),

@@ -111,7 +111,7 @@ enum Command {
     /// shredding all data) then halts, leaving the device wiped and OS-less.
     /// Fast decommissioning wipe; run `restore` afterward to make it usable
     /// again. Macs only for now.
-    Obliterate(RestoreArgs),
+    Obliterate(ObliterateArgs),
     /// Show or manage the firmware cache.
     Cache {
         /// Delete all cached firmware.
@@ -282,12 +282,25 @@ struct RestoreArgs {
     /// Skip the erase confirmation prompt.
     #[arg(long)]
     yes: bool,
+    /// Shut the device down when the restore finishes, instead of starting
+    /// the restored system.
+    #[arg(long)]
+    shutdown: bool,
 }
 
 #[derive(clap::Args)]
 struct ReviveArgs {
     #[command(flatten)]
     firmware: FirmwareArgs,
+}
+
+#[derive(clap::Args)]
+struct ObliterateArgs {
+    #[command(flatten)]
+    firmware: FirmwareArgs,
+    /// Skip the erase confirmation prompt.
+    #[arg(long)]
+    yes: bool,
 }
 
 /// Parse an ECID: `0x`-prefixed or bare hex, or decimal.
@@ -312,6 +325,7 @@ impl FirmwareArgs {
     fn into_opts(
         self,
         mode: restorekit::restore::Mode,
+        after: restorekit::PostRestoreAction,
         yes: bool,
         cache_dir: Option<PathBuf>,
         json: bool,
@@ -325,6 +339,7 @@ impl FirmwareArgs {
             ecid: self.ecid,
             dongle: self.dongle,
             supervisor: self.supervisor,
+            after,
             yes,
             cache_dir,
             json,
@@ -379,6 +394,11 @@ fn main() {
         } => commands::download::run(identifier, os_version, ecid, cli.cache_dir, cli.json),
         Command::Restore(args) => commands::restore::run(args.firmware.into_opts(
             restorekit::restore::Mode::Erase,
+            if args.shutdown {
+                restorekit::PostRestoreAction::Shutdown
+            } else {
+                restorekit::PostRestoreAction::Reboot
+            },
             args.yes,
             cli.cache_dir,
             cli.json,
@@ -386,6 +406,7 @@ fn main() {
         )),
         Command::Revive(args) => commands::restore::run(args.firmware.into_opts(
             restorekit::restore::Mode::Revive,
+            restorekit::PostRestoreAction::Reboot,
             false,
             cli.cache_dir,
             cli.json,
@@ -393,6 +414,7 @@ fn main() {
         )),
         Command::Obliterate(args) => commands::restore::run(args.firmware.into_opts(
             restorekit::restore::Mode::Obliterate,
+            restorekit::PostRestoreAction::Reboot,
             args.yes,
             cli.cache_dir,
             cli.json,

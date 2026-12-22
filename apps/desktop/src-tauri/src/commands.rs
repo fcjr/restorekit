@@ -600,6 +600,7 @@ pub async fn restore(
             ecid,
             cache.as_deref(),
             mode,
+            restore::PostRestoreAction::Reboot,
             false,
             &mut |event| {
                 let _ = app.emit("progress", &event);

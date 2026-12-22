@@ -738,9 +738,17 @@ let fw = firmware::resolve(dev.identifier().unwrap(), None)?;
 let ipsw = firmware::download(&cache, &fw, &mut |event| {
     // download progress, cache hits, checksum verification
 })?;
-restore::restore(&ipsw, dev.ecid.unwrap(), Some(&cache), Mode::Erase, false, &mut |event| {
-    // restore steps, wipe checkpoints, obliteration verdict
-})?;`}
+restore::restore(
+    &ipsw,
+    dev.ecid.unwrap(),
+    Some(&cache),
+    Mode::Erase,
+    PostRestoreAction::Reboot,
+    false,
+    &mut |event| {
+        // restore steps, wipe checkpoints, obliteration verdict
+    },
+)?;`}
         />
       </div>
     </div>

@@ -121,7 +121,7 @@ For an iPhone or iPad, find its ECID with `restorekit list` and run `sudo restor
 Both the desktop app and the CLI are thin shells over the [`restorekit`](https://docs.rs/restorekit) crate. It exposes device discovery, DFU triggering, firmware resolution and downloading, and restore/revive/obliterate through a callback-based API without printing or prompting on its own.
 
 ```rust
-use restorekit::{device, firmware, restore, Event, Mode, Result};
+use restorekit::{device, firmware, restore, Event, Mode, PostRestoreAction, Result};
 
 fn main() -> Result<()> {
     // Pick the sole Mac in DFU mode (device::list() shows everything connected,
@@ -140,11 +140,19 @@ fn main() -> Result<()> {
     })?;
 
     // Erase and restore the Mac.
-    restore::restore(&ipsw, ecid, Some(&cache), Mode::Erase, false, &mut |event| {
-        if let Event::RestoreStep { name, progress, .. } = event {
-            eprintln!("{name}: {:.0}%", progress * 100.0);
-        }
-    })?;
+    restore::restore(
+        &ipsw,
+        ecid,
+        Some(&cache),
+        Mode::Erase,
+        PostRestoreAction::Reboot,
+        false,
+        &mut |event| {
+            if let Event::RestoreStep { name, progress, .. } = event {
+                eprintln!("{name}: {:.0}%", progress * 100.0);
+            }
+        },
+    )?;
     Ok(())
 }
 ```
