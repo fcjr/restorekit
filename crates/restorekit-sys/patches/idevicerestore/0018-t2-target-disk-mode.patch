@@ -1,0 +1,60 @@
+diff --git a/src/idevicerestore.c b/src/idevicerestore.c
+index af74530..7d6734f 100644
+--- a/src/idevicerestore.c
++++ b/src/idevicerestore.c
+@@ -421,6 +421,12 @@ int idevicerestore_start(struct idevicerestore_client_t* client)
+ 
+ 	client->final_status_received = 0;
+ 
++	if ((client->flags & FLAG_T2_TARGET_DISK_MODE) &&
++	    (!client->ecid || !(client->flags & FLAG_ERASE) || client->post_restore_action)) {
++		logger(LL_ERROR, "Target Disk Mode requires an ECID, an erase restore and no PostRestoreAction\n");
++		return -1;
++	}
++
+ 	if ((client->flags & FLAG_LATEST) && (client->flags & FLAG_CUSTOM)) {
+ 		logger(LL_ERROR, "FLAG_LATEST cannot be used with FLAG_CUSTOM.\n");
+ 		return -1;
+@@ -570,6 +576,11 @@ int idevicerestore_start(struct idevicerestore_client_t* client)
+ 	idevicerestore_progress(client, RESTORE_STEP_DETECT, 0.2);
+ 	logger(LL_INFO, "Identified device as %s, %s\n", client->device->hardware_model, client->device->product_type);
+ 
++	if ((client->flags & FLAG_T2_TARGET_DISK_MODE) && client->device->chip_id != 0x8012) {
++		logger(LL_ERROR, "Target Disk Mode requires an Intel Mac with a T2 chip\n");
++		return -1;
++	}
++
+ 	if ((client->flags & FLAG_PWN) && (client->mode != MODE_DFU)) {
+ 		logger(LL_ERROR, "you need to put your device into DFU mode to pwn it.\n");
+ 		return -1;
+diff --git a/src/idevicerestore.h b/src/idevicerestore.h
+index 057c217..e6a0a91 100644
+--- a/src/idevicerestore.h
++++ b/src/idevicerestore.h
+@@ -48,6 +48,8 @@ extern "C" {
+ #define FLAG_IGNORE_ERRORS   (1 << 12)
+ #define FLAG_KEEP_PERS       (1 << 13)
+ #define FLAG_OBLITERATE_ONLY (1 << 14)
++/* Request Target Disk Mode on the next boot after a T2 erase restore. */
++#define FLAG_T2_TARGET_DISK_MODE (1 << 15)
+ #define FLAG_IN_PROGRESS     (1 << 30)
+ 
+ #define RESTORE_VARIANT_ERASE_INSTALL      "Erase Install (IPSW)"
+diff --git a/src/restore.c b/src/restore.c
+index 6e9d859..630dcc5 100644
+--- a/src/restore.c
++++ b/src/restore.c
+@@ -5818,6 +5818,13 @@ int restore_device(struct idevicerestore_client_t* client, plist_t build_identit
+ 	if (client->restore_boot_args) {
+ 		plist_dict_set_item(opts, "RestoreBootArgs", plist_new_string(client->restore_boot_args));
+ 	}
++	if (client->flags & FLAG_T2_TARGET_DISK_MODE) {
++		/* restored reads a nested Boolean independently of PostRestoreAction. */
++		plist_t bridge = plist_new_dict();
++		plist_dict_set_item(bridge, "SetTargetDiskMode", plist_new_bool(1));
++		plist_dict_set_item(opts, "BridgeOS", bridge);
++		logger(LL_INFO, "Requesting BridgeOS.SetTargetDiskMode after erase\n");
++	}
+ 	if (client->post_restore_action) {
+ 		plist_dict_set_item(opts, "PostRestoreAction", plist_new_string(client->post_restore_action));
+ 	}

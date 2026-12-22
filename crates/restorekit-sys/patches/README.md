@@ -109,6 +109,9 @@ compiles the patched copy.
   and boot stage. The command may have run, so never send it again in that
   session. End the attempt with `idevicerestore_firmware_interrupted` set
   and let a caller with DFU control start the Mac over.
+- `0018-t2-target-disk-mode.patch` — drop when
+  [libimobiledevice/idevicerestore#878](https://github.com/libimobiledevice/idevicerestore/pull/878)
+  is merged.
 
 ## libimobiledevice-glue
 
